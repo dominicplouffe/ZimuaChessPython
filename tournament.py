@@ -37,7 +37,7 @@ try:
     import chess.pgn
 except ImportError:
     sys.exit("tournament.py needs python-chess (referee):\n"
-             "  .venv/bin/pip install python-chess\n"
+             "  .venv/bin/pip install -r requirements.txt\n"
              "then run with .venv/bin/python tournament.py ...")
 
 from match import OPENINGS

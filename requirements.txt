@@ -1,0 +1,12 @@
+# The engine itself (main.py) is pure Python with ZERO dependencies —
+# it runs on any Python 3.8+ (or PyPy 3 for ~3x speed; recommended).
+#
+# The packages below are needed only by the development tooling:
+#   tests.py       - cross-validation referee (optional; skipped if absent)
+#   match.py       - engine-vs-engine match runner (required)
+#   tournament.py  - round-robin tournament runner + web UI (required)
+#
+# Install into the project venv:
+#   .venv/bin/pip install -r requirements.txt
+
+chess>=1.10,<2

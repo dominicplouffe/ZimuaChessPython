@@ -1,6 +1,8 @@
 # Zimua Chess Engine
 
-A complete UCI chess engine written in pure Python (no dependencies).
+A complete UCI chess engine written in pure Python. The engine itself has
+**no dependencies**; the testing/match/tournament tooling needs
+`pip install -r requirements.txt` (python-chess, used as referee).
 
 See [ROADMAP.md](ROADMAP.md) for the current-state assessment and the
 prioritized improvement backlog.

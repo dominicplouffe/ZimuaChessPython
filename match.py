@@ -30,7 +30,7 @@ try:
     import chess.pgn
 except ImportError:
     sys.exit("match.py needs python-chess for refereeing:\n"
-             "  .venv/bin/pip install python-chess\n"
+             "  .venv/bin/pip install -r requirements.txt\n"
              "then run with .venv/bin/python match.py ...")
 
 # Short opening lines (UCI coordinate moves) for game variety; each is used
