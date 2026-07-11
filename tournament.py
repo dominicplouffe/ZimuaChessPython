@@ -633,6 +633,10 @@ def main():
                          "enforced via UCI stop)")
     ap.add_argument("--max-plies", type=int, default=350)
     ap.add_argument("--book-seed", type=int, default=1)
+    ap.add_argument("--host", default="127.0.0.1",
+                    help="address to bind the web UI to (default localhost "
+                         "only; use your LAN IP like 192.168.1.20, or "
+                         "0.0.0.0 for all interfaces)")
     ap.add_argument("--port", type=int, default=8080)
     args = ap.parse_args()
 
@@ -678,11 +682,13 @@ def main():
     threading.Thread(target=worker, args=(cfg, out_dir, games),
                      daemon=True).start()
 
-    server = ThreadingHTTPServer(("127.0.0.1", args.port),
+    server = ThreadingHTTPServer((args.host, args.port),
                                  make_handler(cfg, out_dir, games))
     print("tournament '%s': %d engines, %d games, TC %s" % (
         args.name, n, total, STATE["tc"]))
-    print("watch at  http://127.0.0.1:%d" % args.port, flush=True)
+    print("watch at  http://%s:%d" % (
+        "127.0.0.1" if args.host == "0.0.0.0" else args.host,
+        args.port), flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

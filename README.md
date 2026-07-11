@@ -156,6 +156,10 @@ download for every finished game.
   `stop`); flag falls forfeit.
 - Runs detached in the background; stop with
   `kill $(cat tournaments/<name>/pid)`. Rerunning the same name resumes.
+- Web UI binds to localhost by default; pass `--host <your LAN IP>` (e.g.
+  `--host 192.168.0.19`) or `--host 0.0.0.0` to watch from other devices
+  on your network. There is no authentication — only use it on networks
+  you trust.
 - Results persist in `tournaments/<name>/` (state.json, per-game PGNs,
   combined all.pgn).
 - Games run strictly one at a time — this machine's asymmetric cores make
