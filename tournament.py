@@ -72,6 +72,7 @@ class Engine:
         self.proc = None
         self.lines = None
         self.last_score = None  # cp, side-to-move perspective
+        self.last_info = {}     # latest UCI info: depth, score, nodes, pv, ...
 
     def start(self):
         self.proc = subprocess.Popen(
@@ -115,24 +116,37 @@ class Engine:
             self._note_score(line)
 
     def _note_score(self, line):
-        if line.startswith("info") and " score " in line:
-            t = line.split()
-            try:
+        if not line.startswith("info"):
+            return
+        t = line.split()
+        info = {}
+        try:
+            for key in ("depth", "seldepth", "nodes", "nps", "time"):
+                if key in t:
+                    info[key] = int(t[t.index(key) + 1])
+            if "score" in t:
                 i = t.index("score")
                 if t[i + 1] == "cp":
-                    self.last_score = int(t[i + 2])
+                    info["score_cp"] = int(t[i + 2])
+                    self.last_score = info["score_cp"]
                 elif t[i + 1] == "mate":
                     n = int(t[i + 2])
+                    info["score_mate"] = n
                     self.last_score = MATE_SCORE - abs(n) if n > 0 \
                         else -MATE_SCORE + abs(n)
-            except (ValueError, IndexError):
-                pass
+            if "pv" in t:
+                info["pv"] = t[t.index("pv") + 1:]
+        except (ValueError, IndexError):
+            pass
+        if info:
+            self.last_info.update(info)
 
     def new_game(self):
         self.send("ucinewgame")
         self.send("isready")
         self.wait_for("readyok", 20)
         self.last_score = None
+        self.last_info = {}
 
     def bestmove(self, moves, wtime, btime, inc, cap):
         """Ask for a move under the given clock (all seconds).
@@ -200,6 +214,8 @@ def play_game(game_id, white, black, opening, cfg):
     win_streak = draw_streak = 0
     result, reason = None, None
     t0 = time.time()
+    scores = [None] * len(moves)  # white-perspective cp, one per ply
+    live_info = {chess.WHITE: {}, chess.BLACK: {}}
 
     def update_live():
         with STATE_LOCK:
@@ -208,6 +224,9 @@ def play_game(game_id, white, black, opening, cfg):
                 "moves": list(moves), "fens": list(fens),
                 "wtime": round(clocks[chess.WHITE], 1),
                 "btime": round(clocks[chess.BLACK], 1),
+                "scores": list(scores),
+                "winfo": dict(live_info[chess.WHITE]),
+                "binfo": dict(live_info[chess.BLACK]),
             }
 
     update_live()
@@ -248,6 +267,12 @@ def play_game(game_id, white, black, opening, cfg):
         board.push(move)
         moves.append(mv)
         fens.append(board.fen())
+        live_info[side] = dict(mover.last_info)
+        if mover.last_score is None:
+            scores.append(None)
+        else:
+            scores.append(mover.last_score if side == chess.WHITE
+                          else -mover.last_score)
         update_live()
 
         # Score adjudication (both engines' views, white perspective).
@@ -278,7 +303,7 @@ def play_game(game_id, white, black, opening, cfg):
     return {
         "id": game_id, "white": white.name, "black": black.name,
         "result": result, "reason": reason, "plies": len(moves),
-        "moves": moves, "opening": " ".join(opening),
+        "moves": moves, "opening": " ".join(opening), "scores": scores,
         "duration": round(time.time() - t0, 1),
     }
 
@@ -480,6 +505,41 @@ function sq(r,f,p){
     g='<span style="color:'+(w?"#fff":"#111")+'">'+WHITE_GLYPH[p.toLowerCase()]+'</span>';}
   return '<div class="sq '+cls+'">'+g+'</div>';
 }
+function fmtScore(info){
+  if(!info)return '?';
+  if(info.score_mate!=null)return (info.score_mate>=0?"#":"#-")+Math.abs(info.score_mate);
+  if(info.score_cp!=null)return (info.score_cp>0?"+":"")+(info.score_cp/100).toFixed(2);
+  return '?';
+}
+function scoreGraph(scores,idx){
+  const W=360,H=120,PAD=6,CAP=1000;
+  const n=scores.length,pts=[];
+  for(let i=0;i<n;i++){if(scores[i]!=null)pts.push([i,scores[i]]);}
+  if(!pts.length)return '<div class="small">no evaluation yet</div>';
+  const X=i=>n<=1?W/2:PAD+i*(W-2*PAD)/(n-1);
+  const cl=s=>Math.max(-CAP,Math.min(CAP,s));
+  const Y=s=>H/2-cl(s)/CAP*(H/2-PAD);
+  let d=pts.map((p,k)=>(k?"L":"M")+X(p[0]).toFixed(1)+" "+Y(p[1]).toFixed(1)).join(" ");
+  let h='<svg width="'+W+'" height="'+H+'" style="background:#222;border:1px solid #444">';
+  h+='<line x1="0" y1="'+(H/2)+'" x2="'+W+'" y2="'+(H/2)+'" stroke="#555" stroke-dasharray="3 3"/>';
+  h+='<path d="'+d+'" fill="none" stroke="#7ab7ff" stroke-width="1.5"/>';
+  if(idx!=null&&idx>=1){const mx=X(idx-1).toFixed(1);
+    h+='<line x1="'+mx+'" y1="0" x2="'+mx+'" y2="'+H+'" stroke="#4a6"/>';}
+  return h+'</svg>';
+}
+function uciRow(name,info){
+  info=info||{};
+  const pv=(info.pv||[]).slice(0,12).join(" ");
+  return '<tr><td style="text-align:left">'+name+'</td><td>'+(info.depth!=null?info.depth:"")+
+    '</td><td>'+fmtScore(info)+'</td><td>'+(info.time!=null?(info.time/1000).toFixed(1)+"s":"")+
+    '</td><td>'+(info.nodes!=null?info.nodes.toLocaleString():"")+
+    '</td><td class="small" style="text-align:left">'+pv+'</td></tr>';
+}
+function uciTable(winfo,binfo,wname,bname){
+  let h='<table><tr><th style="text-align:left">engine</th><th>depth</th><th>score</th>'+
+    '<th>time</th><th>nodes</th><th style="text-align:left">pv</th></tr>';
+  return h+uciRow(wname,winfo)+uciRow(bname,binfo)+'</table>';
+}
 function viewer(el,data,live){
   let idx=data.fens.length-1;
   function render(){
@@ -488,12 +548,14 @@ function viewer(el,data,live){
     h+='<button onclick="V.go(V.idx+1)">&#9654;</button><button onclick="V.go(1e9)">&#9197;</button> ';
     h+='<span class="small">ply '+idx+'/'+(data.fens.length-1)+'</span></div>';
     if(live)h+='<div class="small">clock W '+live.wtime+'s &middot; B '+live.btime+'s</div>';
+    if(live)h+='<div class="small">eval W '+fmtScore(live.winfo)+' &middot; B '+fmtScore(live.binfo)+'</div>';
     h+='</div><div><b>'+data.white+'</b> vs <b>'+data.black+'</b>';
     if(data.result)h+=' &mdash; '+data.result+' <span class="small">('+data.reason+')</span>';
     h+='<div id="moves">';
     data.moves.forEach((m,i)=>{h+='<span class="mv'+(i===idx-1?" cur":"")+'" onclick="V.go('+(i+1)+')">'+
       (i%2==0?((i/2+1)+". "):"")+m+'</span> ';});
     h+='</div></div></div>';
+    if(data.scores)h+='<div style="margin-top:10px"><div class="small">evaluation, white perspective (green line = shown ply)</div>'+scoreGraph(data.scores,idx)+'</div>';
     el.innerHTML=h;
   }
   window.V={go:i=>{idx=Math.max(0,Math.min(data.fens.length-1,i));window.V.idx=idx;render();},idx:idx};
@@ -505,7 +567,8 @@ async function dash(){
   let h="";
   const doneGames=s.games.filter(g=>g.result).length;
   h+='<p>'+doneGames+' / '+s.total_games+' games'+(s.done?' \\u2014 FINISHED':'')+'</p>';
-  if(s.live){h+='<h2>Live: game '+(s.live.id+1)+'</h2><div id="live"></div>';}
+  if(s.live){h+='<h2>Live: game '+(s.live.id+1)+'</h2><div id="live"></div>'+
+    '<h3>Search output</h3><div id="uci"></div>';}
   h+='<h2>Standings</h2><table><tr><th>#</th><th>engine</th><th>elo</th><th>games</th><th>+</th><th>&minus;</th><th>=</th><th>score%</th></tr>';
   s.engines.forEach((e,i)=>{h+='<tr><td>'+(i+1)+'</td><td>'+e.name+'</td><td>'+e.elo+'</td><td>'+e.games+
     '</td><td>'+e.wins+'</td><td>'+e.losses+'</td><td>'+e.draws+'</td><td>'+e.pct+'</td></tr>';});
@@ -524,8 +587,11 @@ async function dash(){
     '</td><td><a href="/game/'+g.id+'">view</a> <a href="/pgn/'+g.id+'">pgn</a></td></tr>';});
   h+='</table><p><a href="/pgn/all">download all games (PGN)</a></p>';
   document.getElementById("content").innerHTML=h;
-  if(s.live)viewer(document.getElementById("live"),
-    {fens:s.live.fens,moves:s.live.moves,white:s.live.white,black:s.live.black,result:null},s.live);
+  if(s.live){viewer(document.getElementById("live"),
+    {fens:s.live.fens,moves:s.live.moves,white:s.live.white,black:s.live.black,
+     result:null,scores:s.live.scores},s.live);
+    document.getElementById("uci").innerHTML=
+      uciTable(s.live.winfo,s.live.binfo,s.live.white,s.live.black);}
 }
 async function gamePage(id){
   const d=await (await fetch("/api/game/"+id)).json();
@@ -589,7 +655,8 @@ def make_handler(cfg, out_dir, games):
                 return self._json({
                     "white": rec["white"], "black": rec["black"],
                     "result": rec["result"], "reason": rec["reason"],
-                    "moves": rec["moves"], "fens": fens})
+                    "moves": rec["moves"], "fens": fens,
+                    "scores": rec.get("scores")})
             if path == "/pgn/all":
                 fp = os.path.join(out_dir, "all.pgn")
                 if os.path.exists(fp):
