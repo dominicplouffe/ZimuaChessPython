@@ -44,19 +44,33 @@ LOS 100% — GAIN.** The pawn bitboards are exactly the per-file data E3/E4
 need, so those got cheaper. Values untuned; revisit magnitude in a later
 tuning pass if E6 (pawn hash) lands.
 
-**E2. King safety** — *Priority 2 · Impact: high (~+40–70 Elo) · Effort: medium*
-Penalize a broken pawn shield in front of the castled king and count enemy
-pieces attacking the king zone (the 8 squares around the king, weighted by
-attacker type). Without this the engine happily weakens its own king and
-doesn't fear building attacks. Midgame-weighted (taper to ~0 in endgame).
+**E2. King safety** — ⚠️ **partially shipped (shield only), 2026-07-10**
+v1 (pawn shield + blocker-free zone-attack units via a 64-square eval scan)
+was a measured **REGRESSION**: −151 Elo at 100 games — the scan cost ~40%
+nps and the blocker-free approximation misjudged positions. Reverted.
+v2 (pawn shield only, pure bitboard lookups, near-zero cost) measured
+**+30 Elo over 400 games (95% CI −1.4..+61, LOS 97%)** vs v1.1 —
+**shipped as v1.2** under the LOS≥95% decision rule after both batching
+attempts (E3, E4) turned out negative on their own merits. **Lesson
+recorded:** zone-attack units return only when piece bitboards make them
+exact and cheap.
 
-**E3. Pawn-structure penalties** — *Priority 3 · Impact: medium (~+20–30 Elo) · Effort: small*
-Isolated pawns (no friendly pawn on adjacent files), doubled pawns.
-Computed in the same pass as E1.
+**E3. Pawn-structure penalties** — ❌ **tried and reverted 2026-07-10**
+Isolated (−12/−15) + doubled (−8/−12) penalties in the E1 pawn pass.
+Shield+E3 measured +12 Elo (200 games) where shield alone had measured +30
+(400 games) — implying E3 ≈ −18 Elo at these magnitudes, probably
+double-punishing structures the PSTs already discount. Reverted from the
+dev tip. May return later at smaller values as part of a tuning pass.
 
-**E4. Piece-placement bonuses** — *Priority 4 · Impact: medium (~+20–30 Elo) · Effort: small*
-Bishop pair bonus (+~30cp), rook on open / half-open file, rook on 7th rank.
-All cheap lookups once E1's pawn-per-file data exists.
+**E4. Piece-placement bonuses** — ❌ **tried and reverted 2026-07-11**
+Bishop pair (25/45), rook open file (25/10), half-open (12/6), 7th rank
+(20/30), with incrementally-maintained rook bitboards. Shield+E4 measured
+**−34 Elo (300 games, CI −70..+2, LOS 3%)** vs v1.1 where shield alone was
++30 — implying E4 ≈ −60 at these magnitudes. Implementation was verified
+correct by state-consistency tests; the values themselves misled play.
+Pattern across E3/E4: medium eval terms at textbook magnitudes stacked on
+PeSTO PSTs hurt this engine — any retry needs much smaller values and/or a
+proper tuning method. Rook-bitboard code archived in the session scratchpad.
 
 **E5. Mobility** — *Priority 8 · Impact: medium (~+20–40 Elo) · Effort: medium, costly at runtime*
 Count pseudo-legal moves per piece (knights/bishops/rooks/queens), small
@@ -64,35 +78,52 @@ per-move bonus. Standard, but expensive in Python (roughly doubles eval
 cost), which shrinks depth — must be match-tested to prove it's net positive
 here. Deliberately lower priority than its textbook importance.
 
-**E6. Pawn hash table** — *Priority 9 · Impact: speed only · Effort: small*
-Pawn-structure terms (E1/E3) depend only on pawn placement, which changes
-rarely; cache them under a pawns-only Zobrist key. Do after E1/E3 exist and
-only if profiling shows pawn eval is hot.
+**E6. Pawn hash table** — ❌ **tried and reverted 2026-07-11 (benchmark, no match needed)**
+Caching pawn_structure + king_safety by bitboard-derived keys measured
++8% nps in middlegames but **−45% nps in endgames** (consistent across
+runs) — the per-eval key construction and dict lookups cost more than the
+terms they cache. Root cause: after E2 v1's revert the eval has no
+expensive scan left; pawn/shield terms are already a handful of bit ops
+under PyPy. Premise invalid until the eval grows heavy terms again.
 
 ### Tier 2 — Search efficiency (fewer nodes = more depth)
 
 Our node rate is fixed by Python; the wins come from searching *fewer* nodes.
 
-**S1. Reverse futility pruning (static-null-move)** — *Priority 5 · Impact: high (~+30–50 Elo) · Effort: tiny (~5 lines)*
-At shallow depth, not in check, if `static_eval - margin·depth ≥ beta`, return
-early. The single best value-per-line trick available to us.
+**S1+S2. Reverse futility + futility pruning** — ❌ **tried twice and reverted 2026-07-11**
+v1 with the full evaluator as the static: −5 Elo (300 games) — 43% node
+reduction confirmed, but the interior-node eval calls cost as much time as
+they saved. v2 with a cheap material-only `fast_eval`: **−42 Elo (300
+games, CI −78..−6, REGRESSION)** — the cheap eval's blindness to pawn/king
+terms (±100cp here) made pruning decisions confidently wrong and fed bad
+scores into the TT. **Structural finding:** eval-based pruning needs a
+static eval that is simultaneously fast and accurate; this engine's Python
+eval can be either but not both. Revisit only after an eval-speed overhaul
+(e.g. pawn hash E6 making the full eval cheap enough).
 
-**S2. Futility pruning** — *Priority 5 (pairs with S1) · Impact: high (~+30–50 Elo combined with S1) · Effort: small*
-At depth 1–3, skip quiet moves when `static_eval + margin·depth ≤ alpha`
-(never prune when in check, or checks/captures/promotions).
+**S3. Aspiration windows** — ✅ **DONE 2026-07-11, shipped in v1.3** — *measured: +45 Elo*
+±40cp window around the previous iteration's score, reopening the failed
+side fully on a fail-low/high (root refactored into `_root_search` to
+support re-search). Match vs v1.2: **+283 −205 =112 over 600 games, 56.5%,
++45 Elo (95% CI +20..+71), LOS 100% — GAIN.** Beat its own estimate; the
+first search change of the night to survive testing.
 
-**S3. Aspiration windows** — *Priority 6 · Impact: medium (~+10–20 Elo) · Effort: small*
-Start each iteration with a window of ±~40cp around the previous score;
-widen and re-search on fail. 10–20% node reduction at the depths we reach.
+**S4. SEE — static exchange evaluation** — ❌ **SEE-lite tried and reverted 2026-07-11**
+The cheap approximation (skip qsearch captures where attacker > victim and
+the square is defended) measured **−50 Elo (300 games, CI −87..−15,
+REGRESSION)** vs v1.3 — it discards real tactics (recapture sequences,
+defender removal, sacrifices). Qsearch integrity beats qsearch size.
+Full swap-algorithm SEE with x-rays remains open but is expensive to do
+right in Python (repeated attacker scans per capture); revisit only with
+piece bitboards.
 
-**S4. SEE — static exchange evaluation** — *Priority 7 · Impact: medium (~+20–30 Elo) · Effort: medium*
-Compute the material outcome of a capture sequence on one square. Used to
-(a) prune losing captures in quiescence — where most of our nodes go — and
-(b) order captures better than MVV-LVA. The swap algorithm is ~40 lines but
-fiddly (x-ray attackers); needs careful testing.
-
-**S5. Countermove heuristic + continuation history** — *Priority 11 · Impact: small (~+10–15 Elo) · Effort: small*
-Extra quiet-move ordering signals keyed on the previous move. Cheap, modest.
+**S5. Countermove heuristic + continuation history** — ❌ **tried and reverted 2026-07-11**
+Countermove table measured +9 (300 games, LOS 70%) — too small to prove
+alone; batched with qsearch check evasions the pair measured −12 (LOS 25%),
+so both were reverted to keep the baseline honest. Qsearch check evasions
+(a soundness fix — no standing pat in check) also cost more than it gained
+at our depths: the per-qnode in_check() test is the same per-node-cost trap
+as E2 v1/S1+S2. Continuation history untried.
 
 **S6. Singular extensions, razoring, ProbCut, IIR** — *Priority: backlog · Impact: small at our depths · Effort: medium*
 Elite-engine refinements that mostly pay off at depth 15+. Revisit only
@@ -109,15 +140,14 @@ speed. Only worth revisiting under a no-GIL Python or a rewrite.
 iteration. Makes the engine far more useful in a GUI as an analysis engine.
 Requires excluding already-reported root moves per pass and re-sorting.
 
-**U2. Real Hash option** — *Priority 12 · Impact: correctness of long analysis · Effort: small*
-Honor `setoption name Hash value <MB>`: size the TT by entry-count estimate
-and evict (replace-by-depth or always-replace buckets) instead of the current
-"clear everything at 4M entries" cliff, which throws away the whole tree
-mid-analysis.
+**U2. Real Hash option** — ✅ **DONE 2026-07-11, shipped in v1.4**
+`setoption name Hash value <MB>` (default 512, sized at ~150 bytes/entry)
+now controls the TT cap. Eviction policy is still clear-on-full; smarter
+replacement remains possible future work.
 
-**U3. Richer `info` output** — *Priority 13 · Impact: cosmetic · Effort: tiny*
-`seldepth` (deepest qsearch ply reached), `hashfull`, `currmove`/
-`currmovenumber` during long root iterations. GUIs display these.
+**U3. Richer `info` output** — ✅ **DONE 2026-07-11, shipped in v1.4**
+`seldepth` and `hashfull` added to the per-depth info line (no measurable
+nps cost). `currmove`/`currmovenumber` not done.
 
 **U4. Pondering** — *Priority: backlog · Impact: effective-time gain in games · Effort: medium*
 `go ponder` + `ponderhit`: think on the opponent's clock about their expected
@@ -165,30 +195,43 @@ project, not an increment.
 
 ---
 
-## 3. Recommended priority order
+## 3. Status board (updated 2026-07-11 after the overnight session)
 
-| # | ID | Item | Why here |
-|---|----|------|----------|
-| 0 | X1 | ✅ PyPy (done: +269 Elo) | Free ~3× speed; multiplies the value of everything below |
-| 1 | E1 | ✅ Passed pawns (done: +72 Elo, v1.1) | Biggest single eval blind spot |
-| 2 | E2 | King safety | Second-biggest; stops self-inflicted king weaknesses |
-| 3 | E3 | Isolated/doubled pawns | Same code pass as E1, cheap add-on |
-| 4 | E4 | Bishop pair, rook on open file/7th | Cheap once pawn data exists |
-| 5 | S1+S2 | Reverse futility + futility pruning | Best node-reduction per line of code |
-| 6 | S3 | Aspiration windows | Small, reliable node savings |
-| 7 | S4 | SEE pruning in quiescence | Attacks our largest node population |
-| 8 | E5 | Mobility | Real gains but runtime cost — must match-test |
-| 9 | E6 | Pawn hash | Speed-back for E1/E3/E5 if profiling says so |
-| 10 | U1 | MultiPV | Turns Zimua into a real analysis tool |
-| 11 | S5 | Countermove/continuation history | Small ordering gains |
-| 12 | U2 | Real Hash option | Long-analysis correctness |
-| 13 | U3 | info seldepth/hashfull/currmove | Cosmetic |
-| 14 | U5 | Smarter time management | Small match gains |
-| — | U4, X2, X3, S6 | Ponder, book, tablebases, exotic pruning | Backlog — pull in on demand |
-| — | S7, X4, X5 | SMP, bitboards, NNUE | Won't do in pure Python |
+| ID | Item | Outcome |
+|----|------|---------|
+| X1 | PyPy | ✅ +269 Elo measured; default via wrappers |
+| E1 | Passed pawns | ✅ +72 Elo, shipped v1.1 |
+| E2 | King safety | ⚠️ shield only, +30 (LOS 97%), shipped v1.2; zone-attack v1 was −151, reverted |
+| S3 | Aspiration windows | ✅ +45 Elo (600 games), shipped v1.3 |
+| U2/U3 | Hash option, seldepth/hashfull | ✅ shipped v1.4 (protocol only) |
+| E3 | Isolated/doubled pawns | ❌ ≈ −18, reverted |
+| E4 | Bishop pair / rook files | ❌ ≈ −60, reverted |
+| S1+S2 | Futility pruning | ❌ −5 / −42 (two variants), reverted |
+| S4 | SEE-lite qsearch pruning | ❌ −50, reverted |
+| S5 | Countermove (+ qsearch check evasions) | ❌ +9 unprovable alone; batch −12, both reverted |
+| E6 | Eval caches / pawn hash | ❌ −45% endgame nps, reverted (eval already cheap) |
 
-Suggested batching for test-match efficiency: **(E1+E3)** one match,
-**(E2)** one match, **(E4)** one match, **(S1+S2)** one match, then singles.
+**Meta-lessons of the session** (read before attempting more):
+1. In this engine at ~100ms/move, anything that adds per-node or per-eval
+   cost lost every time; the two wins that shipped (aspiration windows,
+   pawn shield) both cost ~nothing per node. Cheap-and-sound beats
+   knowledgeable-and-slow at these depths.
+2. **Winner's curse**: the capstone match (v1.4 vs v1.1, 600 games)
+   measured **+9 Elo (CI −16..+34)** where the shipped gains' point
+   estimates summed to +75. Shipping only what measures well biases the
+   reported numbers upward. Real cumulative overnight strength gain:
+   small but probably positive. Use CI lower bounds as expectations.
+
+**Still open, roughly in order of promise:**
+
+| Item | Notes |
+|------|-------|
+| U1 MultiPV | Analysis usability; no strength claim, no per-node cost |
+| U5 Smarter time management | Needs clock-TC support in match.py first (movetime matches can't measure it) |
+| Value tuning of existing terms | PASSED_/SHIELD_ magnitudes are guesses that happened to win; a systematic sweep could add real Elo without new cost |
+| U4 Ponder | Protocol state machine; free strength in GUI games |
+| E5 mobility, full SEE, X2 book, X3 tablebases | All carry the per-node-cost risk or big dependencies; attempt only with a plan to beat the meta-lesson |
+| S7 SMP, X4 bitboards, X5 NNUE | Won't do in pure Python |
 
 ---
 

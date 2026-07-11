@@ -242,6 +242,30 @@ for _i in range(64):
 PASSED_MG = (0, 4, 8, 14, 25, 45, 80, 0)
 PASSED_EG = (0, 12, 20, 32, 55, 90, 140, 0)
 
+
+# --- king-safety evaluation data -------------------------------------------
+# SHIELD_*[k] holds (near, far) pawn-shield bits per file around a king on
+# 64-index square k: the shield pawn one rank ahead and the same pawn
+# pushed one further.
+
+SHIELD_W = [()] * 64
+SHIELD_B = [()] * 64
+
+for _k in range(64):
+    _kf, _kr = _k & 7, _k >> 3
+    _sw, _sb = [], []
+    for _ff in (_kf - 1, _kf, _kf + 1):
+        if 0 <= _ff <= 7:
+            _sw.append((1 << (((_kr + 1) << 3) | _ff) if _kr + 1 <= 7 else 0,
+                        1 << (((_kr + 2) << 3) | _ff) if _kr + 2 <= 7 else 0))
+            _sb.append((1 << (((_kr - 1) << 3) | _ff) if _kr - 1 >= 0 else 0,
+                        1 << (((_kr - 2) << 3) | _ff) if _kr - 2 >= 0 else 0))
+    SHIELD_W[_k] = tuple(_sw)
+    SHIELD_B[_k] = tuple(_sb)
+
+SHIELD_FAR_PEN = 11    # shield pawn pushed one square
+SHIELD_NONE_PEN = 25   # shield pawn missing from the file
+
 # Signed, per-piece, per-0x88-square score tables (material included).
 # Positive for white pieces, negative for black.
 MG_TABLE = [[0] * 128 for _ in range(16)]
@@ -741,8 +765,10 @@ class Position:
         return c[WN] + c[WB] + c[BN] + c[BB] <= 1
 
     def pawn_structure(self):
-        """Pawn-structure evaluation (currently: passed pawns), returned as
-        (mg, eg) from white's perspective."""
+        """Pawn-structure evaluation (passed pawns), returned as (mg, eg)
+        from white's perspective. (Isolated/doubled penalties were tried —
+        E3 — and measured about -18 Elo at these magnitudes; retune before
+        reintroducing.)"""
         mg = eg = 0
         wp_all = self.wpawns
         bp_all = self.bpawns
@@ -766,11 +792,31 @@ class Position:
                 eg -= PASSED_EG[r]
         return mg, eg
 
+    def king_safety(self):
+        """Midgame king-danger differential, white-perspective: pawn-shield
+        quality in front of each king. Pure bitboard lookups on data that is
+        already maintained incrementally, so it is close to free. Only
+        meaningful at phase > 0 — the taper zeroes it at phase 0, so callers
+        skip it there. (A v1 with zone-attack units cost 40% nps and lost
+        ~150 Elo in match testing; attack units should return only once
+        piece bitboards make them exact and cheap.)"""
+        wshield = bshield = 0
+        wp, bp = self.wpawns, self.bpawns
+        for near, far in SHIELD_W[SQ64[self.king_sq[WHITE]]]:
+            if not wp & near:
+                wshield += SHIELD_FAR_PEN if wp & far else SHIELD_NONE_PEN
+        for near, far in SHIELD_B[SQ64[self.king_sq[BLACK]]]:
+            if not bp & near:
+                bshield += SHIELD_FAR_PEN if bp & far else SHIELD_NONE_PEN
+        return bshield - wshield
+
     def evaluate(self):
         """Static evaluation from the side to move's perspective."""
         pmg, peg = self.pawn_structure()
         mg = self.mg + pmg
         eg = self.eg + peg
+        if self.phase:
+            mg += self.king_safety()
         phase = self.phase if self.phase < TOTAL_PHASE else TOTAL_PHASE
         blended = mg * phase + eg * (TOTAL_PHASE - phase)
         # Truncate toward zero so mirrored positions evaluate symmetrically
@@ -833,16 +879,24 @@ MAX_PLY = 64
 
 TT_EXACT, TT_LOWER, TT_UPPER = 0, 1, 2
 
+ASPIRATION_WINDOW = 40  # initial half-width of the root search window (cp)
+
 
 class TimeUp(Exception):
     pass
 
 
 class Searcher:
+    # Rough bytes per TT entry (int key + tuple value + dict overhead),
+    # used to size the table from the UCI Hash option.
+    TT_ENTRY_BYTES = 150
+
     def __init__(self):
         self.tt = {}
+        self.tt_limit = 512 * 1024 * 1024 // self.TT_ENTRY_BYTES
         self.stop = False
         self.nodes = 0
+        self.seldepth = 0
         self.deadline = None
         self.node_limit = None
         self.killers = [[0, 0] for _ in range(MAX_PLY + 2)]
@@ -864,6 +918,8 @@ class Searcher:
         self.nodes += 1
         if self.nodes & 1023 == 0:
             self.check_limits()
+        if ply > self.seldepth:
+            self.seldepth = ply
         if ply >= MAX_PLY:
             return pos.evaluate()
 
@@ -1053,7 +1109,7 @@ class Searcher:
             flag = TT_UPPER
         else:
             flag = TT_EXACT
-        if len(self.tt) > 4_000_000:
+        if len(self.tt) >= self.tt_limit:
             self.tt.clear()
         self.tt[h] = (depth, flag, store, best_move)
         return best
@@ -1062,6 +1118,29 @@ class Searcher:
     def undo_captured(pos):
         """Did the most recent move on the undo stack capture a piece?"""
         return pos.undo[-1][1]
+
+    def _root_search(self, pos, legal, depth, alpha, beta):
+        """One pass over the root moves with the given window (PVS).
+        Returns (best_move, best_score) for this pass."""
+        iter_best = 0
+        iter_score = -INF
+        for i, m in enumerate(legal):
+            pos.make(m)
+            if i == 0:
+                score = -self.negamax(pos, depth - 1, -beta, -alpha, 1, True)
+            else:
+                score = -self.negamax(pos, depth - 1, -alpha - 1, -alpha,
+                                      1, True)
+                if score > alpha:
+                    score = -self.negamax(pos, depth - 1, -beta, -alpha,
+                                          1, True)
+            pos.unmake()
+            if score > iter_score:
+                iter_score = score
+                iter_best = m
+            if score > alpha:
+                alpha = score
+        return iter_best, iter_score
 
     def pv_line(self, pos, first_move, max_len):
         """Reconstruct the principal variation by walking the TT."""
@@ -1091,6 +1170,7 @@ class Searcher:
         """Iterative deepening search.  Returns (best_move, score)."""
         self.stop = False
         self.nodes = 0
+        self.seldepth = 0
         self.node_limit = node_limit
         start = time.time()
         self.deadline = start + time_limit if time_limit is not None else None
@@ -1105,10 +1185,6 @@ class Searcher:
         board = pos.board
 
         for depth in range(1, max_depth + 1):
-            alpha, beta = -INF, INF
-            iter_best = 0
-            iter_score = -INF
-
             # Order root moves: previous best first, then captures.
             def root_key(m, prev=best_move):
                 if m == prev:
@@ -1119,24 +1195,24 @@ class Searcher:
                 return 0
             legal.sort(key=root_key, reverse=True)
 
+            # Aspiration window: expect the score near the previous
+            # iteration's; on a fail, reopen that side fully and re-search.
+            if depth >= 4 and abs(best_score) < MATE_BOUND:
+                alpha = best_score - ASPIRATION_WINDOW
+                beta = best_score + ASPIRATION_WINDOW
+            else:
+                alpha, beta = -INF, INF
+
             try:
-                for i, m in enumerate(legal):
-                    pos.make(m)
-                    if i == 0:
-                        score = -self.negamax(pos, depth - 1, -beta, -alpha,
-                                              1, True)
+                while True:
+                    iter_best, iter_score = self._root_search(
+                        pos, legal, depth, alpha, beta)
+                    if iter_score <= alpha:
+                        alpha = -INF     # fail low
+                    elif iter_score >= beta:
+                        beta = INF       # fail high
                     else:
-                        score = -self.negamax(pos, depth - 1, -alpha - 1,
-                                              -alpha, 1, True)
-                        if score > alpha:
-                            score = -self.negamax(pos, depth - 1, -beta,
-                                                  -alpha, 1, True)
-                    pos.unmake()
-                    if score > iter_score:
-                        iter_score = score
-                        iter_best = m
-                    if score > alpha:
-                        alpha = score
+                        break
             except TimeUp:
                 # Discard the partial iteration; keep the last full result.
                 break
@@ -1153,11 +1229,14 @@ class Searcher:
                 else:
                     score_str = "score cp %d" % best_score
                 pv = self.pv_line(pos, best_move, depth)
-                print("info depth %d %s nodes %d nps %d time %d pv %s" % (
-                    depth, score_str, self.nodes,
-                    int(self.nodes / max(elapsed, 0.001)),
-                    int(elapsed * 1000),
-                    " ".join(move_to_uci(m) for m in pv)), flush=True)
+                print("info depth %d seldepth %d %s nodes %d nps %d "
+                      "hashfull %d time %d pv %s" % (
+                          depth, max(self.seldepth, depth), score_str,
+                          self.nodes,
+                          int(self.nodes / max(elapsed, 0.001)),
+                          min(1000, len(self.tt) * 1000 // self.tt_limit),
+                          int(elapsed * 1000),
+                          " ".join(move_to_uci(m) for m in pv)), flush=True)
 
             # A forced mate found: no point searching deeper.
             if abs(best_score) > MATE_BOUND:
@@ -1175,7 +1254,7 @@ class Searcher:
 # UCI protocol
 # ---------------------------------------------------------------------------
 
-VERSION = "1.2-dev"
+VERSION = "1.5-dev"
 ENGINE_NAME = "Zimua " + VERSION
 ENGINE_AUTHOR = "Dominic Plouffe"
 
@@ -1218,6 +1297,8 @@ class UCIEngine:
     def cmd_uci(self):
         print("id name %s" % ENGINE_NAME, flush=True)
         print("id author %s" % ENGINE_AUTHOR, flush=True)
+        print("option name Hash type spin default 512 min 1 max 4096",
+              flush=True)
         print("option name ThinkTime type spin default 0 min 0 max 3600",
               flush=True)
         print("option name MoveOverhead type spin default 50 min 0 max 5000",
@@ -1235,6 +1316,11 @@ class UCIEngine:
                 self.think_time = max(0, int(value))
             elif name == "moveoverhead":
                 self.move_overhead = max(0, int(value)) / 1000.0
+            elif name == "hash":
+                mb = min(4096, max(1, int(value)))
+                self.searcher.tt_limit = \
+                    mb * 1024 * 1024 // Searcher.TT_ENTRY_BYTES
+                self.searcher.tt.clear()
         except (ValueError, IndexError):
             pass
 

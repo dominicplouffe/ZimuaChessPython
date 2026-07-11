@@ -123,6 +123,10 @@ draws with an Elo estimate, 95% confidence interval and likelihood of
 superiority. Trust the verdict line: anything whose confidence interval
 straddles zero needs more games, not enthusiasm.
 
+Every match's PGN and outcome is archived in [matches/](matches/) —
+`matches/README.md` is the ledger of every experiment, including the
+failures and what was learned from them.
+
 The development workflow for every strength-affecting change:
 
 1. Make the change in `main.py`.

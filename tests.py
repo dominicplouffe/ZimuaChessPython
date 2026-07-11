@@ -14,7 +14,7 @@ import sys
 import time
 
 from main import (Position, Searcher, perft, move_to_uci, START_FEN,
-                  PASSED_MG, PASSED_EG)
+                  PASSED_MG, PASSED_EG, SHIELD_FAR_PEN, SHIELD_NONE_PEN)
 
 QUICK = "--quick" in sys.argv
 
@@ -111,6 +111,13 @@ def test_incremental_state():
     check("hash/eval/phase/counts/pawns over perft tree", not bad,
           ("mismatches: %s" % set(bad)) if bad else "")
 
+    # Second walk over a promotion-heavy position (covers promo-to-rook).
+    pos = Position("rnbq1k1r/pp1Pbppp/2p5/8/2B5/8/PPP1NnPP/RNBQK2R w KQ - 1 8")
+    bad = []
+    walk(2)
+    check("state consistency incl. promotions", not bad,
+          ("mismatches: %s" % set(bad)) if bad else "")
+
     board_before = None
     pos2 = Position(fen)
     board_before = (list(pos2.board), pos2.castling, pos2.ep, pos2.halfmove,
@@ -190,6 +197,21 @@ def test_eval_terms():
     check("mutually passed pawns, rank-scaled", pos.pawn_structure() == want,
           "got %s want %s" % (pos.pawn_structure(), want))
 
+    # King safety: identical setups cancel out exactly.
+    pos = Position("n5k1/5ppp/8/8/8/8/5PPP/N5K1 w - - 0 1")
+    check("symmetric kings: zero safety differential",
+          pos.king_safety() == 0, "got %d" % pos.king_safety())
+
+    # Black's g-pawn pushed one square: far-shield penalty.
+    pos = Position("n5k1/5p1p/6p1/8/8/8/5PPP/N5K1 w - - 0 1")
+    check("pushed shield pawn penalised",
+          pos.king_safety() == SHIELD_FAR_PEN, "got %d" % pos.king_safety())
+
+    # Black's g-pawn gone entirely: missing-shield penalty.
+    pos = Position("n5k1/5p1p/8/8/8/8/5PPP/N5K1 w - - 0 1")
+    check("missing shield pawn penalised more",
+          pos.king_safety() == SHIELD_NONE_PEN, "got %d" % pos.king_safety())
+
     # Evaluation symmetry: mirroring the board (colors + ranks flipped,
     # side to move swapped) must give the identical mover-relative score.
     try:
@@ -199,6 +221,8 @@ def test_eval_terms():
             "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
             "4k3/1p5p/8/3P4/8/P7/8/4K3 w - - 0 1",
             "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1",
+            "r2q1rk1/pp3ppp/8/8/8/8/PP3PPP/R2Q1RK1 w - - 0 1",
+            "r1bq1rk1/ppp2ppp/2np1n2/2b1p3/2B1P3/2NP1N2/PPP2PPP/R1BQ1RK1 w - - 0 1",
         ]
         asym = [f for f in fens
                 if Position(f).evaluate()
@@ -315,6 +339,9 @@ def test_uci():
         check("uci -> uciok", any(l == "uciok" for l in lines))
         check("declares ThinkTime option",
               any("option name ThinkTime" in l for l in lines))
+        check("declares Hash option",
+              any("option name Hash" in l for l in lines))
+        send("setoption name Hash value 64")
 
         send("isready")
         lines = read_until("readyok")
@@ -330,6 +357,8 @@ def test_uci():
         check("go movetime 1000 -> bestmove", bool(best),
               best[0] if best else "no bestmove")
         check("movetime roughly respected", dt < 3.0, "%.2fs" % dt)
+        check("info includes seldepth and hashfull",
+              any("seldepth" in l and "hashfull" in l for l in lines))
 
         # ThinkTime option forces fixed thinking time.
         send("setoption name ThinkTime value 1")
