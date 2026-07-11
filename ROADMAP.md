@@ -48,12 +48,13 @@ tuning pass if E6 (pawn hash) lands.
 v1 (pawn shield + blocker-free zone-attack units via a 64-square eval scan)
 was a measured **REGRESSION**: −151 Elo at 100 games — the scan cost ~40%
 nps and the blocker-free approximation misjudged positions. Reverted.
-v2 (pawn shield only, pure bitboard lookups, near-zero cost) measured
-**+30 Elo over 400 games (95% CI −1.4..+61, LOS 97%)** vs v1.1 —
-**shipped as v1.2** under the LOS≥95% decision rule after both batching
-attempts (E3, E4) turned out negative on their own merits. **Lesson
-recorded:** zone-attack units return only when piece bitboards make them
-exact and cheap.
+v2 (pawn shield only) measured +30 (CI −1.4..+61, LOS 97%) vs v1.1 and
+shipped as v1.2 — but on 2026-07-11 it was measured at **≈ −104 Elo in the
+post-aspiration engine** (two independent 300-game solo matches: +113 and
++96 for removing it) and was **removed in v1.6**. Either the original +30
+was a winner's-curse fluke (its CI touched −1.4) or the term interacts
+badly with aspiration windows. King safety in any form is back to being an
+open problem; zone-attack units still await piece bitboards.
 
 **E3. Pawn-structure penalties** — ❌ **tried and reverted 2026-07-10**
 Isolated (−12/−15) + doubled (−8/−12) penalties in the E1 pawn pass.
@@ -201,7 +202,7 @@ project, not an increment.
 |----|------|---------|
 | X1 | PyPy | ✅ +269 Elo measured; default via wrappers |
 | E1 | Passed pawns | ✅ +72 Elo, shipped v1.1 |
-| E2 | King safety | ⚠️ shield only, +30 (LOS 97%), shipped v1.2; zone-attack v1 was −151, reverted |
+| E2 | King safety | ❌ shield shipped v1.2 (+30), removed in v1.6 — removal direction confirmed twice but the "+104" magnitude was twin-match amplification (see matches/README.md); true effect likely modest. Zone-attack v1 was −151. King safety fully open |
 | S3 | Aspiration windows | ✅ +45 Elo (600 games), shipped v1.3 |
 | U2/U3 | Hash option, seldepth/hashfull | ✅ shipped v1.4 (protocol only) |
 | E3 | Isolated/doubled pawns | ❌ ≈ −18, reverted |
@@ -216,16 +217,21 @@ project, not an increment.
    cost lost every time; the two wins that shipped (aspiration windows,
    pawn shield) both cost ~nothing per node. Cheap-and-sound beats
    knowledgeable-and-slow at these depths.
-2. **Winner's curse**: the capstone match (v1.4 vs v1.1, 600 games)
-   measured **+9 Elo (CI −16..+34)** where the shipped gains' point
-   estimates summed to +75. Shipping only what measures well biases the
-   reported numbers upward. Real cumulative overnight strength gain:
-   small but probably positive. Use CI lower bounds as expectations.
+2. **Winner's curse**: shipping only what measures well biases reported
+   numbers upward — use CI lower bounds as expectations.
+3. **The measurement instrument matters as much as the change**: the
+   original 30-line opening book produced correlated games that amplified
+   twin-match effects to ±100+ and suppressed cross-version capstones.
+   With the 132-line book (2026-07-11), the honest cumulative standing is
+   **v1.6 vs v1.1 = +61 Elo (CI +25..+98)** — real progress that the old
+   instrument had been hiding. All pre-book-expansion Elo numbers
+   (matches #1–29) carry extra uncertainty beyond their printed CIs.
 
 **Still open, roughly in order of promise:**
 
 | Item | Notes |
 |------|-------|
+| **Fix match methodology first** | Expand match.py's opening book to 100+ lines with random sampling — twin-match amplification and small-book correlation currently make single-constant tuning unmeasurable. Prerequisite for any further tuning |
 | U1 MultiPV | Analysis usability; no strength claim, no per-node cost |
 | U5 Smarter time management | Needs clock-TC support in match.py first (movetime matches can't measure it) |
 | Value tuning of existing terms | PASSED_/SHIELD_ magnitudes are guesses that happened to win; a systematic sweep could add real Elo without new cost |

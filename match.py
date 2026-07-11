@@ -20,6 +20,7 @@ engines' reported scores.
 
 import argparse
 import math
+import random
 import subprocess
 import sys
 import time
@@ -65,6 +66,109 @@ OPENINGS = [
     "c2c4 c7c5 g1f3 g8f6 b1c3 b8c6",            # English, Symmetric
     "g1f3 d7d5 c2c4 e7e6 g2g3 g8f6",            # Reti
     "g1f3 g8f6 g2g3 g7g6 f1g2 f8g7",            # King's Indian Attack
+    # --- expansion 2026-07-11: small books produce correlated games ---
+    "e2e4 e7e5 g1f3 b8c6 f1b5 g8f6 e1g1 f6e4",              # Ruy Berlin
+    "e2e4 e7e5 g1f3 b8c6 f1b5 a7a6 b5a4 g8f6 e1g1 f8e7",    # Ruy Closed
+    "e2e4 e7e5 g1f3 b8c6 f1b5 a7a6 b5c6 d7c6 e1g1 f7f6",    # Ruy Exchange
+    "e2e4 e7e5 g1f3 b8c6 f1c4 g8f6 d2d3 f8c5",              # Two Knights d3
+    "e2e4 e7e5 g1f3 b8c6 f1c4 f8c5 c2c3 g8f6 d2d3 d7d6",    # Pianissimo
+    "e2e4 e7e5 g1f3 b8c6 f1c4 f8c5 b2b4 c5b4 c2c3 b4a5",    # Evans Gambit
+    "e2e4 e7e5 g1f3 b8c6 d2d4 e5d4 f3d4 g8f6 d4c6 b7c6",    # Scotch main
+    "e2e4 e7e5 g1f3 b8c6 b1c3 g8f6 d2d4 e5d4 f3d4 f8b4",    # Scotch Four Knights
+    "e2e4 e7e5 g1f3 b8c6 b1c3 g8f6 f1b5 f8b4",              # Four Knights Spanish
+    "e2e4 e7e5 g1f3 g8f6 f3e5 d7d6 e5f3 f6e4 d2d4 d6d5",    # Petroff Classical
+    "e2e4 e7e5 g1f3 g8f6 d2d4 f6e4 f1d3 d7d5 f3e5 f8d6",    # Petroff Steinitz
+    "e2e4 e7e5 f2f4 e5f4 g1f3 g7g5 h2h4 g5g4 f3e5",         # KGA Kieseritzky
+    "e2e4 e7e5 f2f4 f8c5 g1f3 d7d6 c2c3 g8f6",              # KG Declined
+    "e2e4 e7e5 b1c3 g8f6 g2g3 d7d5 e4d5 f6d5",              # Vienna g3
+    "e2e4 e7e5 d2d4 e5d4 d1d4 b8c6 d4e3 g8f6",              # Center Game
+    "e2e4 e7e5 d2d4 e5d4 c2c3 d7d5 e4d5 d8d5 c3d4 b8c6",    # Danish declined
+    "e2e4 e7e5 g1f3 d7d6 d2d4 e5d4 f3d4 g8f6 b1c3 f8e7",    # Philidor
+    "e2e4 e7e5 g1f3 b8c6 c2c3 g8f6 d2d4 f6e4",              # Ponziani
+    "e2e4 e7e5 f1c4 g8f6 d2d3 c7c6 g1f3 d7d5",              # Bishop's Opening
+    "e2e4 e7e5 g1f3 b8c6 d2d4 e5d4 f1c4 g8f6 e4e5 d7d5",    # Scotch Gambit
+    "e2e4 c7c5 g1f3 d7d6 d2d4 c5d4 f3d4 g8f6 b1c3 g7g6",    # Sicilian Dragon
+    "e2e4 c7c5 g1f3 d7d6 d2d4 c5d4 f3d4 g8f6 b1c3 a7a6",    # Najdorf
+    "e2e4 c7c5 g1f3 d7d6 d2d4 c5d4 f3d4 g8f6 b1c3 b8c6",    # Sicilian Classical
+    "e2e4 c7c5 g1f3 b8c6 d2d4 c5d4 f3d4 g8f6 b1c3 e7e5",    # Sveshnikov
+    "e2e4 c7c5 g1f3 e7e6 d2d4 c5d4 f3d4 a7a6",              # Sicilian Kan
+    "e2e4 c7c5 g1f3 e7e6 d2d4 c5d4 f3d4 b8c6 b1c3 d8c7",    # Taimanov
+    "e2e4 c7c5 c2c3 g8f6 e4e5 f6d5 d2d4 c5d4 g1f3 b8c6",    # Alapin 2...Nf6
+    "e2e4 c7c5 c2c3 d7d5 e4d5 d8d5 d2d4 g8f6",              # Alapin 2...d5
+    "e2e4 c7c5 g1f3 b8c6 f1b5 g7g6 e1g1 f8g7",              # Rossolimo
+    "e2e4 c7c5 g1f3 d7d6 f1b5 c8d7 b5d7 d8d7 c2c4",         # Moscow
+    "e2e4 c7c5 b1c3 b8c6 f2f4 g7g6 g1f3 f8g7",              # Grand Prix
+    "e2e4 c7c5 g1f3 b8c6 d2d4 c5d4 f3d4 g7g6 b1c3 f8g7",    # Accelerated Dragon
+    "e2e4 c7c5 g1f3 b8c6 d2d4 c5d4 f3d4 g7g6 c2c4 f8g7",    # Maroczy Bind
+    "e2e4 c7c5 d2d4 c5d4 c2c3 g8f6 e4e5 f6d5",              # Smith-Morra declined
+    "e2e4 c7c5 d2d4 c5d4 c2c3 d4c3 b1c3 b8c6 g1f3 d7d6",    # Smith-Morra accepted
+    "e2e4 c7c5 g1f3 e7e6 d2d3 b8c6 g2g3 d7d5 b1d2 g8f6 f1g2 f8e7",  # KIA vs Sicilian
+    "e2e4 c7c5 b1c3 b8c6 g2g3 g7g6 f1g2 f8g7 d2d3 d7d6 f2f4 e7e6",  # Closed Sicilian f4
+    "e2e4 e7e6 d2d4 d7d5 b1c3 f8b4 e4e5 c7c5",              # French Winawer
+    "e2e4 e7e6 d2d4 d7d5 b1d2 g8f6 e4e5 f6d7 f1d3 c7c5",    # French Tarrasch
+    "e2e4 e7e6 d2d4 d7d5 e4d5 e6d5 g1f3 g8f6 f1d3 f8d6",    # French Exchange
+    "e2e4 e7e6 d2d4 d7d5 b1c3 d5e4 c3e4 b8d7 g1f3 g8f6",    # French Rubinstein
+    "e2e4 e7e6 d2d4 d7d5 e4e5 c7c5 c2c3 b8c6 g1f3 d8b6",    # French Advance main
+    "e2e4 c7c6 d2d4 d7d5 e4d5 c6d5 c2c4 g8f6 b1c3 e7e6",    # Caro Panov
+    "e2e4 c7c6 d2d4 d7d5 e4d5 c6d5 f1d3 b8c6 c2c3 g8f6",    # Caro Exchange
+    "e2e4 c7c6 b1c3 d7d5 g1f3 c8g4 h2h3 g4f3 d1f3 e7e6",    # Caro Two Knights
+    "e2e4 c7c6 d2d4 d7d5 f2f3 e7e6 b1c3 g8f6",              # Caro Fantasy
+    "e2e4 d7d5 e4d5 g8f6 d2d4 f6d5 g1f3 g7g6",              # Scandinavian Modern
+    "e2e4 d7d5 e4d5 d8d5 b1c3 d5d6 d2d4 g8f6 g1f3 a7a6",    # Scandinavian Qd6
+    "e2e4 g8f6 e4e5 f6d5 c2c4 d5b6 d2d4 d7d6",              # Alekhine Four Pawns setup
+    "e2e4 g8f6 e4e5 f6d5 d2d4 d7d6 g1f3 c8g4",              # Alekhine Modern
+    "e2e4 d7d6 d2d4 g8f6 b1c3 g7g6 f2f4 f8g7 g1f3 c7c5",    # Pirc Austrian
+    "e2e4 d7d6 d2d4 g8f6 b1c3 g7g6 g1f3 f8g7 f1e2 e8g8",    # Pirc Classical
+    "e2e4 g7g6 d2d4 f8g7 b1c3 d7d6 f2f4 g8f6",              # Modern Defence
+    "e2e4 b7b6 d2d4 c8b7 f1d3 e7e6 g1f3 c7c5",              # Owen's Defence
+    "d2d4 d7d5 c2c4 e7e6 b1c3 g8f6 c4d5 e6d5 c1g5 c7c6",    # QGD Exchange
+    "d2d4 d7d5 c2c4 e7e6 b1c3 g8f6 g1f3 f8b4",              # QGD Ragozin
+    "d2d4 d7d5 c2c4 e7e6 g1f3 g8f6 c1g5 f8e7 e2e3 e8g8",    # QGD Orthodox
+    "d2d4 d7d5 c2c4 d5c4 e2e4 e7e5 g1f3 e5d4 f1c4 b8c6",    # QGA Central
+    "d2d4 d7d5 c2c4 d5c4 g1f3 g8f6 e2e3 e7e6 f1c4 c7c5",    # QGA Classical
+    "d2d4 d7d5 c2c4 c7c6 g1f3 g8f6 b1c3 d5c4 a2a4 c8f5",    # Slav Main
+    "d2d4 d7d5 c2c4 c7c6 c4d5 c6d5 b1c3 g8f6 g1f3 b8c6",    # Slav Exchange
+    "d2d4 d7d5 c2c4 c7c6 g1f3 g8f6 b1c3 e7e6 e2e3 b8d7",    # Semi-Slav
+    "d2d4 d7d5 c2c4 c7c6 g1f3 g8f6 b1c3 e7e6 c1g5 d5c4",    # Semi-Slav Botvinnik
+    "d2d4 d7d5 c2c4 b8c6 b1c3 d5c4 g1f3 g8f6",              # Chigorin
+    "d2d4 d7d5 c2c4 e7e5 d4e5 d5d4 g1f3 b8c6",              # Albin
+    "d2d4 g8f6 c2c4 e7e6 g2g3 d7d5 f1g2 d5c4 g1f3 f8e7",    # Catalan Open
+    "d2d4 g8f6 c2c4 e7e6 g2g3 d7d5 f1g2 f8e7 g1f3 e8g8",    # Catalan Closed
+    "d2d4 g8f6 c2c4 g7g6 b1c3 f8g7 e2e4 d7d6 g1f3 e8g8 f1e2 e7e5",  # KID Classical
+    "d2d4 g8f6 c2c4 g7g6 b1c3 f8g7 e2e4 d7d6 f2f3 e8g8",    # KID Samisch
+    "d2d4 g8f6 c2c4 g7g6 g1f3 f8g7 g2g3 e8g8 f1g2 d7d6",    # KID Fianchetto
+    "d2d4 g8f6 c2c4 g7g6 b1c3 d7d5 c4d5 f6d5 e2e4 d5c3 b2c3 f8g7",  # Grunfeld Exchange
+    "d2d4 g8f6 c2c4 g7g6 b1c3 d7d5 g1f3 f8g7 d1b3 d5c4 b3c4 e8g8",  # Grunfeld Russian
+    "d2d4 g8f6 c2c4 e7e6 b1c3 f8b4 e2e3 e8g8 f1d3 d7d5",    # Nimzo Rubinstein
+    "d2d4 g8f6 c2c4 e7e6 b1c3 f8b4 d1c2 e8g8",              # Nimzo Classical
+    "d2d4 g8f6 c2c4 e7e6 b1c3 f8b4 f2f3 d7d5",              # Nimzo f3
+    "d2d4 g8f6 c2c4 e7e6 g1f3 b7b6 g2g3 c8b7 f1g2 f8e7",    # QID Fianchetto
+    "d2d4 g8f6 c2c4 e7e6 g1f3 f8b4 c1d2 d8e7",              # Bogo-Indian
+    "d2d4 g8f6 c2c4 c7c5 d4d5 b7b5 c4b5 a7a6 b5a6 g7g6",    # Benko
+    "d2d4 g8f6 c2c4 c7c5 d4d5 e7e6 b1c3 e6d5 c4d5 d7d6 e2e4 g7g6",  # Modern Benoni
+    "d2d4 g8f6 c2c4 e7e5 d4e5 f6g4 c1f4 b8c6 g1f3 f8b4",    # Budapest
+    "d2d4 g8f6 c2c4 d7d6 b1c3 e7e5 g1f3 b8d7 e2e4 f8e7",    # Old Indian
+    "d2d4 f7f5 g2g3 g8f6 f1g2 g7g6 g1f3 f8g7 e1g1 e8g8",    # Dutch Leningrad
+    "d2d4 f7f5 g2g3 g8f6 f1g2 e7e6 g1f3 d7d5 e1g1 f8d6",    # Dutch Stonewall
+    "d2d4 g8f6 c1g5 f6e4 g5f4 c7c5 f2f3 e4f6",              # Trompowsky
+    "d2d4 d7d5 g1f3 g8f6 c1f4 c7c5 e2e3 b8c6 c2c3 e7e6",    # London main
+    "d2d4 g8f6 g1f3 g7g6 c1f4 f8g7 e2e3 d7d6 h2h3 e8g8",    # London vs KID
+    "d2d4 g8f6 g1f3 e7e6 c1g5 c7c5 e2e3 f8e7",              # Torre
+    "d2d4 d7d5 g1f3 g8f6 e2e3 e7e6 f1d3 c7c5 c2c3 b8c6",    # Colle
+    "d2d4 d7d5 g1f3 g8f6 e2e3 e7e6 f1d3 c7c5 b2b3 b8c6",    # Colle-Zukertort
+    "c2c4 e7e5 b1c3 b8c6 g2g3 g7g6 f1g2 f8g7 d2d3 d7d6",    # English Closed
+    "c2c4 e7e5 b1c3 b8c6 g2g3 g7g6 f1g2 f8g7 e2e4 d7d6",    # English Botvinnik
+    "c2c4 c7c5 g1f3 g8f6 g2g3 b7b6 f1g2 c8b7 e1g1 e7e6",    # English Hedgehog
+    "c2c4 g8f6 b1c3 e7e6 e2e4 d7d5 e4e5 d5d4 e5f6 d4c3",    # Flohr-Mikenas
+    "c2c4 g8f6 b1c3 d7d5 c4d5 f6d5 g2g3 g7g6 f1g2 d5b6",    # Anglo-Grunfeld
+    "c2c4 c7c5 b1c3 b8c6 g1f3 g8f6 g2g3 d7d5 c4d5 f6d5",    # Symmetric English
+    "g1f3 d7d5 g2g3 g8f6 f1g2 e7e6 e1g1 f8e7 d2d3 e8g8",    # KIA
+    "g1f3 d7d5 c2c4 c7c6 b2b3 g8f6 g2g3 c8f5 f1g2 e7e6",    # Reti Capablanca
+    "g1f3 d7d5 c2c4 d5c4 e2e3 g8f6 f1c4 e7e6",              # Reti gambit
+    "g1f3 g8f6 g2g3 g7g6 b2b3 f8g7 c1b2 e8g8 f1g2 d7d6",    # Double fianchetto
+    "b2b3 e7e5 c1b2 b8c6 e2e3 g8f6 f1b5 f8d6",              # Larsen
+    "b2b3 d7d5 c1b2 c7c5 e2e3 b8c6 g1f3 g8f6",              # Nimzo-Larsen
+    "f2f4 d7d5 g1f3 g8f6 e2e3 g7g6 f1e2 f8g7 e1g1 e8g8",    # Bird
 ]
 
 WIN_ADJ_SCORE = 700    # centipawns, from white's perspective
@@ -260,6 +364,9 @@ def main():
     ap.add_argument("--movetime", type=int, default=100, help="ms per move")
     ap.add_argument("--max-plies", type=int, default=250)
     ap.add_argument("--pgn", default=None, help="write games to this PGN file")
+    ap.add_argument("--book-seed", type=int, default=1,
+                    help="seed for shuffling the opening book (vary between "
+                         "matches so repeats don't replay the same subset)")
     args = ap.parse_args()
 
     e2_path = args.e2 or newest_version()
@@ -269,7 +376,13 @@ def main():
     for line in OPENINGS:  # validate the book
         b = chess.Board()
         for mv in line.split():
-            b.push(chess.Move.from_uci(mv))
+            move = chess.Move.from_uci(mv)
+            if move not in b.legal_moves:
+                sys.exit("illegal opening line: %s (at %s)" % (line, mv))
+            b.push(move)
+
+    book = list(OPENINGS)
+    random.Random(args.book_seed).shuffle(book)
 
     e1 = EngineProc(args.e1, args.python1, args.movetime)
     e2 = EngineProc(e2_path, args.python2, args.movetime)
@@ -283,7 +396,7 @@ def main():
     t0 = time.time()
     try:
         for pair in range(args.games // 2):
-            opening = OPENINGS[pair % len(OPENINGS)].split()
+            opening = book[pair % len(book)].split()
             for e1_is_white in (True, False):
                 white, black = (e1, e2) if e1_is_white else (e2, e1)
                 res_w, reason, board = play_game(white, black, opening,

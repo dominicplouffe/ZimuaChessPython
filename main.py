@@ -239,32 +239,12 @@ for _i in range(64):
                 PASSED_B[_i] |= 1 << ((_rr << 3) | _ff)
 
 # Bonus by relative rank (0 = own back rank ... 7 = promotion rank).
+# A 1.5x boost of these values was shipped as v1.5 on contaminated match
+# data (concurrent-match scheduler bias) and measured -54 Elo when
+# re-validated solo; v1.5 was pulled. These originals stand.
 PASSED_MG = (0, 4, 8, 14, 25, 45, 80, 0)
 PASSED_EG = (0, 12, 20, 32, 55, 90, 140, 0)
 
-
-# --- king-safety evaluation data -------------------------------------------
-# SHIELD_*[k] holds (near, far) pawn-shield bits per file around a king on
-# 64-index square k: the shield pawn one rank ahead and the same pawn
-# pushed one further.
-
-SHIELD_W = [()] * 64
-SHIELD_B = [()] * 64
-
-for _k in range(64):
-    _kf, _kr = _k & 7, _k >> 3
-    _sw, _sb = [], []
-    for _ff in (_kf - 1, _kf, _kf + 1):
-        if 0 <= _ff <= 7:
-            _sw.append((1 << (((_kr + 1) << 3) | _ff) if _kr + 1 <= 7 else 0,
-                        1 << (((_kr + 2) << 3) | _ff) if _kr + 2 <= 7 else 0))
-            _sb.append((1 << (((_kr - 1) << 3) | _ff) if _kr - 1 >= 0 else 0,
-                        1 << (((_kr - 2) << 3) | _ff) if _kr - 2 >= 0 else 0))
-    SHIELD_W[_k] = tuple(_sw)
-    SHIELD_B[_k] = tuple(_sb)
-
-SHIELD_FAR_PEN = 11    # shield pawn pushed one square
-SHIELD_NONE_PEN = 25   # shield pawn missing from the file
 
 # Signed, per-piece, per-0x88-square score tables (material included).
 # Positive for white pieces, negative for black.
@@ -792,31 +772,17 @@ class Position:
                 eg -= PASSED_EG[r]
         return mg, eg
 
-    def king_safety(self):
-        """Midgame king-danger differential, white-perspective: pawn-shield
-        quality in front of each king. Pure bitboard lookups on data that is
-        already maintained incrementally, so it is close to free. Only
-        meaningful at phase > 0 — the taper zeroes it at phase 0, so callers
-        skip it there. (A v1 with zone-attack units cost 40% nps and lost
-        ~150 Elo in match testing; attack units should return only once
-        piece bitboards make them exact and cheap.)"""
-        wshield = bshield = 0
-        wp, bp = self.wpawns, self.bpawns
-        for near, far in SHIELD_W[SQ64[self.king_sq[WHITE]]]:
-            if not wp & near:
-                wshield += SHIELD_FAR_PEN if wp & far else SHIELD_NONE_PEN
-        for near, far in SHIELD_B[SQ64[self.king_sq[BLACK]]]:
-            if not bp & near:
-                bshield += SHIELD_FAR_PEN if bp & far else SHIELD_NONE_PEN
-        return bshield - wshield
-
     def evaluate(self):
-        """Static evaluation from the side to move's perspective."""
+        """Static evaluation from the side to move's perspective.
+
+        Note: a pawn-shield king-safety term shipped in v1.2 (+30 vs v1.1)
+        but was found to be worth about -104 Elo in the post-aspiration
+        configuration (two independent 300-game solo matches) and was
+        removed in v1.6. King safety in any form remains an open problem
+        for this engine."""
         pmg, peg = self.pawn_structure()
         mg = self.mg + pmg
         eg = self.eg + peg
-        if self.phase:
-            mg += self.king_safety()
         phase = self.phase if self.phase < TOTAL_PHASE else TOTAL_PHASE
         blended = mg * phase + eg * (TOTAL_PHASE - phase)
         # Truncate toward zero so mirrored positions evaluate symmetrically
@@ -1254,7 +1220,7 @@ class Searcher:
 # UCI protocol
 # ---------------------------------------------------------------------------
 
-VERSION = "1.5-dev"
+VERSION = "1.7-dev"
 ENGINE_NAME = "Zimua " + VERSION
 ENGINE_AUTHOR = "Dominic Plouffe"
 

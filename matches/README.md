@@ -7,6 +7,10 @@ the PGNs; this file is the ledger of every match run, in order.
 All matches: movetime 100ms/move, both engines under PyPy unless noted,
 color-swapped pairs from match.py's built-in opening book.
 
+Book history: matches #1–29 used a 30-line book (see the twin-match
+amplification notice below). From #30 on, the book has 132 lines with
+`--book-seed` shuffling.
+
 | # | Date | Candidate | Baseline | Games | Result (W-L-D) | Elo (95% CI) | LOS | Verdict | Action taken |
 |---|------|-----------|----------|-------|----------------|--------------|-----|---------|--------------|
 | 1 | 2026-07-10 | 1.1-dev (identical code) | 1.0 | 6 | 2-2-2 | +0 | 50% | harness smoke test | match.py validated |
@@ -31,6 +35,53 @@ color-swapped pairs from match.py's built-in opening book.
 
 | 16 | 2026-07-11 | capstone: v1.4 vs v1.1 (cumulative overnight progress) | 1.1 | 300 | 129-115-56 | +16 (−19..+52) | 81% | well below the naive +75 sum of shipped gains — true values likely at the low ends of their CIs | extended (see #17) |
 | 17 | 2026-07-11 | capstone batch 2 (pooled: 600 games, 252-237-111, **+9, CI −16..+34, LOS 75%**) | 1.1 | 300 | 123-122-55 | +1 (−35..+37) | 53% | cumulative gain over v1.1 is small — winner's curse: gating on good-looking results systematically overstates point estimates | recorded honestly; no reverts (no version measured worse than its predecessor) |
+
+| 18 | 2026-07-11 | tune: passed pawns ×1.5 | 1.4 | 300 | 135-111-54 | +28 (−8..+64) | 94% | strong positive lean | extended (see #21) |
+| 19 | 2026-07-11 | tune: passed pawns ×0.67 | 1.4 | 300 | 114-124-62 | −12 (−47..+24) | 26% | negative lean — confirms gradient toward larger values | direction rejected |
+| 20 | 2026-07-11 | tune: passed pawns ×2.0 | 1.4 | 300 | 112-126-62 | −16 (−52..+19) | 18% | overshoot — value curve peaks near ×1.5 | direction rejected |
+| 21 | 2026-07-11 | tune: passed pawns ×1.5, batch 2 (pooled: 600 games, 288-212-100, **+44, CI +19..+70, LOS 100%**) | 1.4 | 300 | 153-101-46 | +61 (+25..+98) | 100% | GAIN (pooled CI fully positive) | ×1.5 values shipped as **v1.5** |
+
+| 22 | 2026-07-11 | tune: shield ×1.5 (17/38) | 1.5 | 300 | 125-129-46 | −5 (−41..+32) | 40% | flat — stiffer shield not better | direction rejected |
+| 23 | 2026-07-11 | tune: shield ×0.6 (7/15) | 1.5 | 300 | 183-60-57 | **+151 (+115..+191)** | 100% | huge — likely interaction: boosted passer values reward pawn advances that stiff shield penalties were vetoing | extraordinary result → confirmation batch + ×0 endpoint probe (see #24-25) |
+| 24 | 2026-07-11 | tune: shield ×0.6, confirmation batch 2 | 1.5 | 300 | 110-132-58 | −26 (−61..+10) | 8% | **contradicts batch 1 by ~7σ → experiment invalid** | triggered the concurrency investigation below |
+| 25 | 2026-07-11 | tune: shield ×0 (term disabled) | 1.5 | 300 | 173-83-44 | +108 (+71..+147) | 100% | quarantined (concurrent run) | to be re-run solo |
+
+## ⚠️ CONTAMINATION NOTICE — matches #18–25 quarantined
+
+Matches #18–25 were run **two at a time in parallel**. This machine has
+**8 performance + 2 efficiency cores**; four engine processes plus two
+referees exceed the P-cores, so one engine can be persistently scheduled
+onto E-cores — an effective time-odds handicap worth ±100–150 Elo in a
+random direction per launch. Proof: shield ×0.6 measured +151 (CI
++115..+191) and −26 (CI −61..+10) in two same-conditions batches —
+non-overlapping intervals, impossible under valid sampling.
+
+**Consequences:** the v1.5 ship decision (#18/#21) rests on contaminated
+data and is being re-validated solo (#26). All #18–25 point estimates are
+meaningless. Matches #1–17 ran solo and are unaffected.
+
+**New rule: never run more than one match at a time on this machine.**
+
+| # | Date | Candidate | Baseline | Games | Result (W-L-D) | Elo (95% CI) | LOS | Verdict | Action taken |
+|---|------|-----------|----------|-------|----------------|--------------|-----|---------|--------------|
+| 26 | 2026-07-11 | re-validation: v1.5 vs v1.4 (SOLO) | 1.4 | 300 | 104-150-46 | **−54 (−91..−18)** | 0% | REGRESSION — the ×1.5 passed-pawn values are genuinely worse; the concurrent-era "+44" was pure scheduler artifact | **v1.5 pulled** (files deleted, values reverted); version number 1.5 retired, never to be reused |
+| 27 | 2026-07-11 | shield ×0 vs v1.4 (SOLO re-run of quarantined #25) | 1.4 | 300 | 173-79-48 | **+113 (+76..+152)** | 100% | replicates quarantined #25 almost exactly — the shield term is genuinely harmful in the current (post-aspiration) configuration, despite its legit +30 at v1.2 time | confirmation batch running (#28) before removing the term |
+| 28 | 2026-07-11 | shield ×0 vs v1.4, solo confirmation batch 2 (pooled: 600 games, 337-162-101, **+104, CI +77..+131**) | 1.4 | 300 | 164-83-53 | +96 (+60..+134) | 100% | replicated — shield term genuinely ~−104 in the post-aspiration engine | shield removed entirely, shipped as **v1.6** |
+| 29 | 2026-07-11 | capstone re-run: v1.6 vs v1.1 (SOLO) | 1.1 | 300 | 128-116-56 | +14 (−22..+50) | 78% | contradicts #27/28's magnitude → exposed the twin-match amplification effect (below) | v1.6 kept (simpler, non-negative evidence) but its "+104" claim retracted as magnitude |
+| 30 | 2026-07-11 | capstone with 132-line book: v1.6 vs v1.1 (SOLO, book-seed 7) | 1.1 | 300 | 150-98-52 | **+61 (+25..+98)** | 100% | GAIN — with real opening diversity the cumulative progress is clearly positive; the old book's correlation had been suppressing capstone numbers (+14 → +61) | v1.6 stands as the strongest version, now on trustworthy evidence |
+
+## ⚠️ Twin-match amplification (learned from #27-29)
+
+Matches between **near-identical engines** (same code, one constant
+changed) produce highly correlated games on our 30-line opening book: the
+one small difference decides whole opening blocks the same way, variance
+collapses, and modest true effects measure as ±100+ Elo. Matches #27/28
+(+113, +96 for shield removal) are twin matches; the cross-version
+capstone (#29) puts the same engine at +14 vs v1.1. **Treat twin-match
+Elo numbers as direction-only. Fix before further tuning: expand the
+opening book to 100+ lines (and consider random book sampling).**
+All single-constant tuning results (#18-25, already quarantined for
+concurrency) were twin matches too — doubly invalid.
 
 ## Decision rules
 

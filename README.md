@@ -135,6 +135,35 @@ The development workflow for every strength-affecting change:
 4. Keep the change only on a GAIN verdict; then `python snapshot.py <ver>`
    to make it the new baseline.
 
+## Tournaments (with live web viewer)
+
+Run a full round-robin between engine versions (or any UCI engines):
+
+```sh
+./tournament.sh night1 --iterations 10 --base-time 10 --increment 0.1
+```
+
+Then open **http://127.0.0.1:8080** — live board of the current game,
+standings with fitted Elo, W/L/D crosstable, and a replay viewer + PGN
+download for every finished game.
+
+- Engines come from `engines.json` (`[{"name": ..., "cmd": ...}, ...]`) —
+  add any third-party UCI engine by its command.
+- `--iterations N` = N color-swapped pairs per opponent (10 → 20 games
+  against each engine).
+- Real clock time control: `--base-time` seconds + `--increment` seconds
+  per move, optional `--move-cap` hard per-move limit (enforced via UCI
+  `stop`); flag falls forfeit.
+- Runs detached in the background; stop with
+  `kill $(cat tournaments/<name>/pid)`. Rerunning the same name resumes.
+- Results persist in `tournaments/<name>/` (state.json, per-game PGNs,
+  combined all.pgn).
+- Games run strictly one at a time — this machine's asymmetric cores make
+  concurrent games unfair (see matches/README.md).
+
+Rough duration math: 6 engines × 10 iterations = 300 games; at 10+0.1
+that's ~3–5 hours. 50 iterations at 60+0.6 is multi-day.
+
 ## Tests
 
 ```sh

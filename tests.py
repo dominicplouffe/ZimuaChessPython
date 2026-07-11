@@ -14,7 +14,7 @@ import sys
 import time
 
 from main import (Position, Searcher, perft, move_to_uci, START_FEN,
-                  PASSED_MG, PASSED_EG, SHIELD_FAR_PEN, SHIELD_NONE_PEN)
+                  PASSED_MG, PASSED_EG)
 
 QUICK = "--quick" in sys.argv
 
@@ -196,21 +196,6 @@ def test_eval_terms():
     want = (PASSED_MG[4] - PASSED_MG[1], PASSED_EG[4] - PASSED_EG[1])
     check("mutually passed pawns, rank-scaled", pos.pawn_structure() == want,
           "got %s want %s" % (pos.pawn_structure(), want))
-
-    # King safety: identical setups cancel out exactly.
-    pos = Position("n5k1/5ppp/8/8/8/8/5PPP/N5K1 w - - 0 1")
-    check("symmetric kings: zero safety differential",
-          pos.king_safety() == 0, "got %d" % pos.king_safety())
-
-    # Black's g-pawn pushed one square: far-shield penalty.
-    pos = Position("n5k1/5p1p/6p1/8/8/8/5PPP/N5K1 w - - 0 1")
-    check("pushed shield pawn penalised",
-          pos.king_safety() == SHIELD_FAR_PEN, "got %d" % pos.king_safety())
-
-    # Black's g-pawn gone entirely: missing-shield penalty.
-    pos = Position("n5k1/5p1p/8/8/8/8/5PPP/N5K1 w - - 0 1")
-    check("missing shield pawn penalised more",
-          pos.king_safety() == SHIELD_NONE_PEN, "got %d" % pos.king_safety())
 
     # Evaluation symmetry: mirroring the board (colors + ranks flipped,
     # side to move swapped) must give the identical mover-relative score.
