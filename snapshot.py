@@ -47,10 +47,18 @@ def main():
     os.chmod(dst, os.stat(dst).st_mode | stat.S_IXUSR | stat.S_IXGRP)
 
     # Wrapper script so UCI GUIs (BanksiaGUI, Arena, ...) can register this
-    # version as a plain executable engine.
+    # version as a plain executable engine. Prefers PyPy (~3x faster search),
+    # falls back to system Python; absolute paths because GUI apps don't
+    # inherit Homebrew's PATH.
     wrapper = os.path.join(dst_dir, "zimua-%s.sh" % version)
     with open(wrapper, "w") as f:
-        f.write("#!/bin/sh\nexec /usr/bin/python3 %s\n" % dst)
+        f.write("#!/bin/sh\n"
+                "PYPY=/opt/homebrew/bin/pypy3\n"
+                'ENGINE="%s"\n'
+                'if [ -x "$PYPY" ]; then\n'
+                '    exec "$PYPY" "$ENGINE"\n'
+                "fi\n"
+                'exec /usr/bin/python3 "$ENGINE"\n' % dst)
     os.chmod(wrapper, os.stat(wrapper).st_mode | stat.S_IXUSR | stat.S_IXGRP)
 
     print("froze main.py -> %s (id name Zimua %s)"

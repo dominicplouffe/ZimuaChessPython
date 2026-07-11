@@ -129,11 +129,17 @@ sharply between iterations.
 
 ### Tier 4 — Big-ticket / environmental
 
-**X1. Run under PyPy** — *Priority 0 (do first, it's free) · Impact: ~10× nps ≈ +150–250 Elo · Effort: trivial*
-Pure-Python code is PyPy-compatible as-is. `brew install pypy3`, point the
-GUI wrapper at `pypy3 main.py`, done. One JIT caveat: the first seconds of a
-game are slower while PyPy warms up. Nothing else on this list comes close
-per unit effort. (CPython remains fully supported.)
+**X1. Run under PyPy** — ✅ **DONE 2026-07-10** — *measured: ~3× nps, +269 Elo*
+PyPy 3.11 installed via Homebrew; full test suite passes under it unchanged.
+Benchmark: depth 10 vs depth 8 in the same 5s think (~154k vs ~55k nps —
+the "~10×" folklore estimate was optimistic for this workload; ~3× is the
+honest number, JIT warmup included). Match verdict (40 games, movetime
+100ms, identical engine code): **+29 −3 =8, 82.5%, +269 Elo
+(95% CI +172..+428), LOS 100%.** GUI wrappers (`ziuma.sh`,
+`versions/*.sh`) now prefer `/opt/homebrew/bin/pypy3` with automatic
+fallback to system Python; `snapshot.py` emits the same wrapper for new
+versions. CPython remains fully supported. JIT caveat stands: the first
+seconds of a game are slower while PyPy warms up.
 
 **X2. Opening book** — *Priority: optional · Impact: variety, not strength · Effort: small–medium*
 Standard practice is to let the GUI handle the book (Banksia can); building
@@ -161,7 +167,7 @@ project, not an increment.
 
 | # | ID | Item | Why here |
 |---|----|------|----------|
-| 0 | X1 | PyPy | Free ~10× speed; multiplies the value of everything below |
+| 0 | X1 | ✅ PyPy (done: +269 Elo) | Free ~3× speed; multiplies the value of everything below |
 | 1 | E1 | Passed pawns | Biggest single eval blind spot |
 | 2 | E2 | King safety | Second-biggest; stops self-inflicted king weaknesses |
 | 3 | E3 | Isolated/doubled pawns | Same code pass as E1, cheap add-on |
