@@ -13,7 +13,8 @@ import subprocess
 import sys
 import time
 
-from main import Position, Searcher, perft, move_to_uci, START_FEN
+from main import (Position, Searcher, perft, move_to_uci, START_FEN,
+                  PASSED_MG, PASSED_EG)
 
 QUICK = "--quick" in sys.argv
 
@@ -96,6 +97,8 @@ def test_incremental_state():
             bad.append("eval")
         if counts != fresh.counts:
             bad.append("counts")
+        if (pos.wpawns, pos.bpawns) != (fresh.wpawns, fresh.bpawns):
+            bad.append("pawn-bitboards")
         if depth == 0 or bad:
             return
         for m in pos.gen_moves():
@@ -105,7 +108,7 @@ def test_incremental_state():
             pos.unmake()
 
     walk(2)
-    check("hash/eval/phase/counts over perft tree", not bad,
+    check("hash/eval/phase/counts/pawns over perft tree", not bad,
           ("mismatches: %s" % set(bad)) if bad else "")
 
     board_before = None
@@ -145,6 +148,13 @@ def test_search_tactics():
     check("takes the free queen", move_to_uci(move) == "e4d5",
           "got %s" % move_to_uci(move))
 
+    # Endgame technique: the passed pawn should be pushed (or escorted).
+    pos = Position("8/8/1P6/8/7k/8/6K1/8 w - - 0 1")
+    s.new_game()
+    move, score = s.search(pos, max_depth=8, info=False)
+    check("pushes the passed pawn", move_to_uci(move) == "b6b7",
+          "got %s score %d" % (move_to_uci(move), score))
+
     # Stalemate position: no legal moves, not in check.
     pos = Position("7k/5Q2/6K1/8/8/8/8/8 b - - 0 1")
     check("stalemate detected (no legal moves, not in check)",
@@ -153,6 +163,50 @@ def test_search_tactics():
     # Checkmate position.
     pos = Position("6kR/6P1/6K1/8/8/8/8/8 b - - 0 1")
     check("checkmate detected", not pos.gen_legal() and pos.in_check())
+
+
+def test_eval_terms():
+    print("evaluation terms:")
+
+    # Lone white pawn on d5 (rank index 4) is passed.
+    pos = Position("4k3/8/8/3P4/8/8/8/4K3 w - - 0 1")
+    check("lone d5 pawn is passed",
+          pos.pawn_structure() == (PASSED_MG[4], PASSED_EG[4]),
+          "got %s" % (pos.pawn_structure(),))
+
+    # Black pawn ahead on the same file: neither pawn is passed.
+    pos = Position("4k3/3p4/8/3P4/8/8/8/4K3 w - - 0 1")
+    check("blocked d-file pawns not passed", pos.pawn_structure() == (0, 0),
+          "got %s" % (pos.pawn_structure(),))
+
+    # Black pawn ahead on an adjacent file: neither is passed.
+    pos = Position("4k3/4p3/8/3P4/8/8/8/4K3 w - - 0 1")
+    check("adjacent-file guard stops passer", pos.pawn_structure() == (0, 0),
+          "got %s" % (pos.pawn_structure(),))
+
+    # Pawns that have passed each other are both passed; asymmetric ranks.
+    pos = Position("4k3/7p/8/P7/8/8/8/4K3 w - - 0 1")
+    want = (PASSED_MG[4] - PASSED_MG[1], PASSED_EG[4] - PASSED_EG[1])
+    check("mutually passed pawns, rank-scaled", pos.pawn_structure() == want,
+          "got %s want %s" % (pos.pawn_structure(), want))
+
+    # Evaluation symmetry: mirroring the board (colors + ranks flipped,
+    # side to move swapped) must give the identical mover-relative score.
+    try:
+        import chess
+        fens = [
+            START_FEN,
+            "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
+            "4k3/1p5p/8/3P4/8/P7/8/4K3 w - - 0 1",
+            "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1",
+        ]
+        asym = [f for f in fens
+                if Position(f).evaluate()
+                != Position(chess.Board(f).mirror().fen()).evaluate()]
+        check("evaluation is color-symmetric", not asym,
+              asym[0] if asym else "")
+    except ImportError:
+        print("  (mirror symmetry check skipped: python-chess not installed)")
 
 
 def test_draw_rules():
@@ -322,6 +376,7 @@ def main():
     test_perft()
     test_incremental_state()
     test_search_tactics()
+    test_eval_terms()
     test_draw_rules()
     test_against_python_chess()
     test_uci()

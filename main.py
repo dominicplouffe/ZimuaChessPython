@@ -219,6 +219,29 @@ EG_PST = [None, [  # pawn
     -53, -34, -21, -11, -28, -14, -24, -43,
 ]]
 
+# --- pawn-structure evaluation data ---------------------------------------
+# Pawn locations are tracked as 64-bit bitboards (bit = rank*8 + file) so
+# passed-pawn detection is one mask test per pawn.
+
+SQ64 = [((sq >> 4) << 3) | (sq & 7) for sq in range(128)]
+
+# PASSED_W[i]: squares an enemy pawn must NOT occupy for a white pawn on
+# 64-square index i to be passed (same + adjacent files, ranks ahead).
+PASSED_W = [0] * 64
+PASSED_B = [0] * 64
+for _i in range(64):
+    _f, _r = _i & 7, _i >> 3
+    for _ff in (_f - 1, _f, _f + 1):
+        if 0 <= _ff <= 7:
+            for _rr in range(_r + 1, 8):
+                PASSED_W[_i] |= 1 << ((_rr << 3) | _ff)
+            for _rr in range(_r):
+                PASSED_B[_i] |= 1 << ((_rr << 3) | _ff)
+
+# Bonus by relative rank (0 = own back rank ... 7 = promotion rank).
+PASSED_MG = (0, 4, 8, 14, 25, 45, 80, 0)
+PASSED_EG = (0, 12, 20, 32, 55, 90, 140, 0)
+
 # Signed, per-piece, per-0x88-square score tables (material included).
 # Positive for white pieces, negative for black.
 MG_TABLE = [[0] * 128 for _ in range(16)]
@@ -251,6 +274,9 @@ class Position:
         self.eg = 0
         self.phase = 0
 
+        self.wpawns = 0
+        self.bpawns = 0
+
         rank, file = 7, 0
         for ch in parts[0]:
             if ch == "/":
@@ -268,6 +294,10 @@ class Position:
                 self.phase += PHASE_WEIGHT[piece & 7]
                 if piece & 7 == KING:
                     self.king_sq[piece >> 3] = sq
+                elif piece == WP:
+                    self.wpawns |= 1 << SQ64[sq]
+                elif piece == BP:
+                    self.bpawns |= 1 << SQ64[sq]
                 file += 1
 
         self.side = WHITE if len(parts) < 2 or parts[1] == "w" else BLACK
@@ -515,7 +545,8 @@ class Position:
         h = self.hash
 
         self.undo.append((move, captured, self.castling, self.ep,
-                          self.halfmove, h, self.mg, self.eg, self.phase))
+                          self.halfmove, h, self.mg, self.eg, self.phase,
+                          self.wpawns, self.bpawns))
         self.hash_history.append(h)
 
         h ^= Z_SIDE
@@ -534,6 +565,20 @@ class Position:
             self.eg -= EG_TABLE[captured][to]
             self.phase -= PHASE_WEIGHT[captured & 7]
             self.counts[captured] -= 1
+            if captured == WP:
+                self.wpawns &= ~(1 << SQ64[to])
+            elif captured == BP:
+                self.bpawns &= ~(1 << SQ64[to])
+
+        if piece & 7 == PAWN:
+            if color == WHITE:
+                self.wpawns &= ~(1 << SQ64[frm])
+                if not promo:
+                    self.wpawns |= 1 << SQ64[to]
+            else:
+                self.bpawns &= ~(1 << SQ64[frm])
+                if not promo:
+                    self.bpawns |= 1 << SQ64[to]
 
         if promo:
             new_piece = promo | (color << 3)
@@ -559,6 +604,10 @@ class Position:
             self.mg -= MG_TABLE[cap_piece][cap_sq]
             self.eg -= EG_TABLE[cap_piece][cap_sq]
             self.counts[cap_piece] -= 1
+            if color == WHITE:
+                self.bpawns &= ~(1 << SQ64[cap_sq])
+            else:
+                self.wpawns &= ~(1 << SQ64[cap_sq])
         elif flag == FLAG_CASTLE:
             if to == frm + 2:
                 r_frm, r_to = frm + 3, frm + 1
@@ -588,7 +637,7 @@ class Position:
 
     def unmake(self):
         (move, captured, castling, ep, halfmove,
-         h, mg, eg, phase) = self.undo.pop()
+         h, mg, eg, phase, wpawns, bpawns) = self.undo.pop()
         self.hash_history.pop()
         self.hash = h
         self.castling = castling
@@ -597,6 +646,8 @@ class Position:
         self.mg = mg
         self.eg = eg
         self.phase = phase
+        self.wpawns = wpawns
+        self.bpawns = bpawns
         self.side ^= 1
         color = self.side
         if color == BLACK:
@@ -636,7 +687,8 @@ class Position:
 
     def make_null(self):
         self.undo.append((0, 0, self.castling, self.ep,
-                          self.halfmove, self.hash, self.mg, self.eg, self.phase))
+                          self.halfmove, self.hash, self.mg, self.eg,
+                          self.phase, self.wpawns, self.bpawns))
         self.hash_history.append(self.hash)
         h = self.hash ^ Z_SIDE
         if self.ep >= 0:
@@ -648,7 +700,8 @@ class Position:
 
     def unmake_null(self):
         (_, _, self.castling, self.ep, self.halfmove,
-         self.hash, self.mg, self.eg, self.phase) = self.undo.pop()
+         self.hash, self.mg, self.eg, self.phase,
+         self.wpawns, self.bpawns) = self.undo.pop()
         self.hash_history.pop()
         self.side ^= 1
 
@@ -687,10 +740,43 @@ class Position:
             return False
         return c[WN] + c[WB] + c[BN] + c[BB] <= 1
 
+    def pawn_structure(self):
+        """Pawn-structure evaluation (currently: passed pawns), returned as
+        (mg, eg) from white's perspective."""
+        mg = eg = 0
+        wp_all = self.wpawns
+        bp_all = self.bpawns
+        p = wp_all
+        while p:
+            lsb = p & -p
+            p ^= lsb
+            idx = lsb.bit_length() - 1
+            if not bp_all & PASSED_W[idx]:
+                r = idx >> 3
+                mg += PASSED_MG[r]
+                eg += PASSED_EG[r]
+        p = bp_all
+        while p:
+            lsb = p & -p
+            p ^= lsb
+            idx = lsb.bit_length() - 1
+            if not wp_all & PASSED_B[idx]:
+                r = 7 - (idx >> 3)
+                mg -= PASSED_MG[r]
+                eg -= PASSED_EG[r]
+        return mg, eg
+
     def evaluate(self):
         """Static evaluation from the side to move's perspective."""
+        pmg, peg = self.pawn_structure()
+        mg = self.mg + pmg
+        eg = self.eg + peg
         phase = self.phase if self.phase < TOTAL_PHASE else TOTAL_PHASE
-        score = (self.mg * phase + self.eg * (TOTAL_PHASE - phase)) // TOTAL_PHASE
+        blended = mg * phase + eg * (TOTAL_PHASE - phase)
+        # Truncate toward zero so mirrored positions evaluate symmetrically
+        # (floor division would skew negative scores by one).
+        score = blended // TOTAL_PHASE if blended >= 0 \
+            else -(-blended // TOTAL_PHASE)
         return (score if self.side == WHITE else -score) + 10  # tempo
 
     def display(self):
@@ -1089,7 +1175,7 @@ class Searcher:
 # UCI protocol
 # ---------------------------------------------------------------------------
 
-VERSION = "1.1-dev"
+VERSION = "1.2-dev"
 ENGINE_NAME = "Zimua " + VERSION
 ENGINE_AUTHOR = "Dominic Plouffe"
 

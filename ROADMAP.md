@@ -34,13 +34,15 @@ The search is complete for a classical engine of this class; the eval knows
 only material and piece placement. These items teach it the concepts it
 currently loses games over.
 
-**E1. Passed pawns** — *Priority 1 · Impact: high (~+50–80 Elo) · Effort: small*
-Score pawns with no enemy pawns blocking or guarding their path, scaled by
-rank (a 6th-rank passer is worth far more than a 3rd-rank one) and boosted in
-the endgame. Right now the engine only values a passer once promotion is
-inside its search horizon — far too late. Needs a per-file enemy-pawn lookup;
-cheapest correct version recomputes from the board at eval time, faster
-version uses a pawn hash (E6).
+**E1. Passed pawns** — ✅ **DONE 2026-07-10, shipped in v1.1** — *measured: +72 Elo*
+Implemented with incrementally-maintained per-color pawn bitboards and
+precomputed passer masks (O(1) test per pawn), rank-scaled tapered bonuses
+(mg 4→80, eg 12→140). Also fixed a pre-existing eval asymmetry (floor
+division skewed negative scores by 1cp). Match verdict vs v1.0 (200 games,
+PyPy, movetime 100ms): **+106 −65 =29, 60.2%, +72 Elo (95% CI +28..+119),
+LOS 100% — GAIN.** The pawn bitboards are exactly the per-file data E3/E4
+need, so those got cheaper. Values untuned; revisit magnitude in a later
+tuning pass if E6 (pawn hash) lands.
 
 **E2. King safety** — *Priority 2 · Impact: high (~+40–70 Elo) · Effort: medium*
 Penalize a broken pawn shield in front of the castled king and count enemy
@@ -168,7 +170,7 @@ project, not an increment.
 | # | ID | Item | Why here |
 |---|----|------|----------|
 | 0 | X1 | ✅ PyPy (done: +269 Elo) | Free ~3× speed; multiplies the value of everything below |
-| 1 | E1 | Passed pawns | Biggest single eval blind spot |
+| 1 | E1 | ✅ Passed pawns (done: +72 Elo, v1.1) | Biggest single eval blind spot |
 | 2 | E2 | King safety | Second-biggest; stops self-inflicted king weaknesses |
 | 3 | E3 | Isolated/doubled pawns | Same code pass as E1, cheap add-on |
 | 4 | E4 | Bishop pair, rook on open file/7th | Cheap once pawn data exists |
