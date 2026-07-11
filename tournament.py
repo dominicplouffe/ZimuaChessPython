@@ -481,139 +481,296 @@ def worker(cfg, out_dir, games):
 # ---------------------------------------------------------------------------
 
 PAGE = """<!doctype html><html><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Zimua Tournament</title><style>
-body{font-family:-apple-system,sans-serif;margin:20px;background:#1e1e24;color:#ddd}
-h1,h2{color:#fff} a{color:#7ab7ff;text-decoration:none}
-table{border-collapse:collapse;margin:10px 0}
-td,th{border:1px solid #444;padding:4px 10px;text-align:center}
-th{background:#2a2a33} tr:nth-child(even){background:#26262e}
-.board{display:grid;grid-template-columns:repeat(8,44px);border:2px solid #555;width:352px}
-.sq{width:44px;height:44px;font-size:34px;line-height:44px;text-align:center}
-.lt{background:#e8d0aa}.dk{background:#a97a4f}
-.sq span{text-shadow:0 0 2px #fff}
-.wrap{display:flex;gap:40px;flex-wrap:wrap}
-.mv{cursor:pointer;padding:1px 4px}.mv.cur{background:#4a6}
-#moves{max-width:360px;line-height:1.7}
-button{background:#333;color:#ddd;border:1px solid #555;padding:4px 12px;margin:2px;cursor:pointer}
-.small{color:#999;font-size:0.9em}
+:root{--bg:#262421;--panel:#312e2b;--panel2:#3a3733;--border:#46433f;
+  --ink:#e8e6e3;--muted:#98948f;--accent:#81b64c;--accent2:#a3d160;
+  --lt:#ebecd0;--dk:#779556;--sq:min(calc((100vw - 20px)/8),54px)}
+*{box-sizing:border-box}
+body{font-family:-apple-system,"Segoe UI",sans-serif;margin:0;
+  background:var(--bg);color:var(--ink)}
+a{color:var(--accent2);text-decoration:none}
+header{background:var(--panel);border-bottom:1px solid var(--border);
+  padding:10px 18px;display:flex;align-items:baseline;gap:14px;flex-wrap:wrap}
+header h1{font-size:18px;margin:0}
+header .sub{color:var(--muted);font-size:13px}
+.progress{flex:1;min-width:120px;height:6px;background:var(--panel2);
+  border-radius:3px;align-self:center}
+.progress i{display:block;height:6px;background:var(--accent);
+  border-radius:3px;transition:width .5s}
+.layout{display:flex;gap:18px;padding:18px;max-width:1180px;margin:0 auto;
+  align-items:flex-start}
+.boardcol{flex:0 0 auto;max-width:calc(var(--sq)*8)}
+.panelcol{flex:1;min-width:280px}
+@media(max-width:860px){.layout{flex-direction:column;padding:8px}
+  .panelcol{width:100%}}
+.board{display:grid;grid-template-columns:repeat(8,var(--sq));
+  border-radius:4px;overflow:hidden}
+.sqc{width:var(--sq);height:var(--sq);font-size:calc(var(--sq)*.78);
+  line-height:var(--sq);text-align:center;user-select:none}
+.ltc{background:var(--lt)}.dkc{background:var(--dk)}
+.pbar{display:flex;align-items:center;gap:10px;background:var(--panel);
+  border:1px solid var(--border);border-radius:6px;padding:7px 12px;margin:6px 0}
+.pbar.active{border-color:var(--accent);
+  box-shadow:0 0 0 1px var(--accent)}
+.dot{width:13px;height:13px;border-radius:50%;border:2px solid #777;flex:none}
+.pbar .nm{font-weight:600;flex:1;white-space:nowrap;overflow:hidden;
+  text-overflow:ellipsis}
+.pbar .ev{color:var(--muted);font-variant-numeric:tabular-nums}
+.pbar .clk{font-variant-numeric:tabular-nums;font-weight:600;font-size:16px;
+  background:var(--panel2);padding:2px 9px;border-radius:4px}
+.ctrl{display:flex;gap:6px;margin:8px 0;align-items:center}
+.ctrl button{background:var(--panel2);color:var(--ink);border:1px solid
+  var(--border);border-radius:4px;padding:5px 14px;cursor:pointer;font-size:15px}
+.ctrl button:hover{background:var(--border)}
+.ctrl .ply{color:var(--muted);font-size:13px;margin-left:auto}
+.card{background:var(--panel);border:1px solid var(--border);border-radius:8px;
+  padding:12px;margin-bottom:14px;overflow-x:auto}
+.card h3{margin:0 0 8px;font-size:13px;color:var(--muted);font-weight:600;
+  text-transform:uppercase;letter-spacing:.5px}
+.tabs{display:flex;gap:2px;margin-bottom:12px;background:var(--panel);
+  border:1px solid var(--border);border-radius:8px;padding:4px;flex-wrap:wrap}
+.tab{flex:1;text-align:center;padding:7px 4px;border-radius:6px;cursor:pointer;
+  color:var(--muted);font-size:13px;font-weight:600;white-space:nowrap}
+.tab.on{background:var(--accent);color:#1c2a10}
+table{border-collapse:collapse;width:100%;font-size:13px}
+td,th{padding:6px 8px;text-align:center;border-bottom:1px solid var(--border)}
+th{color:var(--muted);font-weight:600;font-size:12px}
+tr:last-child td{border-bottom:none}
+tbody tr:hover{background:var(--panel2)}
+td.l,th.l{text-align:left}
+.win{color:var(--accent2)}.loss{color:#e0705a}
+.mvtbl{max-height:330px;overflow-y:auto}
+.mvtbl td{cursor:pointer;font-variant-numeric:tabular-nums}
+.mvtbl td.cur{background:var(--accent);color:#1c2a10;border-radius:3px}
+.mvtbl td.num{color:var(--muted)}
+.small{color:var(--muted);font-size:12px}
+.badge{background:var(--accent);color:#1c2a10;border-radius:4px;
+  padding:1px 8px;font-size:12px;font-weight:700}
+#tip{position:fixed;pointer-events:none;background:#1a1917;color:var(--ink);
+  border:1px solid var(--border);border-radius:4px;padding:3px 8px;
+  font-size:12px;display:none;z-index:9}
+.pv{font-family:ui-monospace,monospace;font-size:12px;color:var(--muted);
+  word-break:break-all}
 </style></head><body>
-<h1>Zimua Tournament <span class="small" id="tname"></span></h1>
-<div id="content"></div>
+<header><h1 id="ttl">Zimua Tournament</h1><span class="sub" id="sub"></span>
+<div class="progress"><i id="prog" style="width:0%"></i></div>
+<span class="sub" id="cnt"></span></header>
+<div class="layout"><div class="boardcol" id="boardcol"></div>
+<div class="panelcol" id="panelcol"></div></div>
+<div id="tip"></div>
 <script>
 // \\uFE0E forces text (not emoji) presentation so CSS colors apply on
 // mobile — iOS otherwise renders chess glyphs as emoji.
-const WHITE_GLYPH={p:"\\u265F\\uFE0E",n:"\\u265E\\uFE0E",b:"\\u265D\\uFE0E",
+const G={p:"\\u265F\\uFE0E",n:"\\u265E\\uFE0E",b:"\\u265D\\uFE0E",
   r:"\\u265C\\uFE0E",q:"\\u265B\\uFE0E",k:"\\u265A\\uFE0E"};
+const UI={tab:"standings",idx:null,follow:true,key:null,data:null,live:null};
+
 function boardHtml(fen){
   let rows=fen.split(" ")[0].split("/"),h='<div class="board">';
   for(let r=0;r<8;r++){let f=0;
     for(const ch of rows[r]){
       if(/\\d/.test(ch)){for(let i=0;i<+ch;i++){h+=sq(r,f++,"");}}
-      else{h+=sq(r,f++,ch);}
-    }}
+      else{h+=sq(r,f++,ch);}}}
   return h+'</div>';
 }
 function sq(r,f,p){
-  let cls=(r+f)%2?"dk":"lt",g="";
+  let cls=(r+f)%2?"dkc":"ltc",g="";
   if(p){const w=p===p.toUpperCase();
-    g='<span style="color:'+(w?"#fff":"#111")+'">'+WHITE_GLYPH[p.toLowerCase()]+'</span>';}
-  return '<div class="sq '+cls+'">'+g+'</div>';
+    g='<span style="color:'+(w?"#fff":"#151412")+
+      ';text-shadow:0 1px 2px rgba(0,0,0,.4)">'+G[p.toLowerCase()]+'</span>';}
+  return '<div class="sqc '+cls+'">'+g+'</div>';
 }
 function fmtScore(info){
-  if(!info)return '?';
-  if(info.score_mate!=null)return (info.score_mate>=0?"#":"#-")+Math.abs(info.score_mate);
+  if(!info)return "\\u2014";
+  if(info.score_mate!=null)return (info.score_mate>=0?"+M":"-M")+Math.abs(info.score_mate);
   if(info.score_cp!=null)return (info.score_cp>0?"+":"")+(info.score_cp/100).toFixed(2);
-  return '?';
+  return "\\u2014";
 }
-function scoreGraph(scores,idx){
-  const W=360,H=120,PAD=6,CAP=1000;
-  const n=scores.length,pts=[];
-  for(let i=0;i<n;i++){if(scores[i]!=null)pts.push([i,scores[i]]);}
-  if(!pts.length)return '<div class="small">no evaluation yet</div>';
-  const X=i=>n<=1?W/2:PAD+i*(W-2*PAD)/(n-1);
-  const cl=s=>Math.max(-CAP,Math.min(CAP,s));
-  const Y=s=>H/2-cl(s)/CAP*(H/2-PAD);
-  let d=pts.map((p,k)=>(k?"L":"M")+X(p[0]).toFixed(1)+" "+Y(p[1]).toFixed(1)).join(" ");
-  let h='<svg width="'+W+'" height="'+H+'" style="background:#222;border:1px solid #444">';
-  h+='<line x1="0" y1="'+(H/2)+'" x2="'+W+'" y2="'+(H/2)+'" stroke="#555" stroke-dasharray="3 3"/>';
-  h+='<path d="'+d+'" fill="none" stroke="#7ab7ff" stroke-width="1.5"/>';
-  if(idx!=null&&idx>=1){const mx=X(idx-1).toFixed(1);
-    h+='<line x1="'+mx+'" y1="0" x2="'+mx+'" y2="'+H+'" stroke="#4a6"/>';}
+function fmtClock(s){
+  if(s==null)return "";
+  s=Math.max(0,s);const m=Math.floor(s/60);
+  return m+":"+String(Math.floor(s%60)).padStart(2,"0");
+}
+function playerBar(name,isWhite,clock,info,active){
+  return '<div class="pbar'+(active?' active':'')+'">'+
+    '<span class="dot" style="background:'+(isWhite?'#fff':'#1a1917')+'"></span>'+
+    '<span class="nm">'+name+'</span>'+
+    (info!==undefined?'<span class="ev">'+fmtScore(info)+'</span>':'')+
+    (clock!=null?'<span class="clk">'+fmtClock(clock)+'</span>':'')+'</div>';
+}
+// Evaluation chart: single series, white's advantage, split at the zero
+// line — light fill above (white better), dark below (black better).
+function evalChart(scores,idx){
+  const W=430,H=110,n=scores.length;
+  if(!n)return '<div class="small">no evaluation yet</div>';
+  // Scale to the game's actual swing (min ±3 pawns, max ±10) so close
+  // games don't flatten into a line.
+  const maxAbs=Math.max.apply(null,scores.map(s=>Math.abs(s||0)));
+  const CAP=Math.max(300,Math.min(1000,maxAbs));
+  const X=i=>n<=1?W/2:i*W/(n-1);
+  const cl=s=>Math.max(-CAP,Math.min(CAP,s==null?0:s));
+  const Y=s=>H/2-cl(s)/CAP*(H/2-4);
+  let d="M0 "+Y(scores[0]).toFixed(1);
+  for(let i=1;i<n;i++)d+="L"+X(i).toFixed(1)+" "+Y(scores[i]).toFixed(1);
+  const area=d+"L"+W+" "+(H/2)+"L0 "+(H/2)+"Z";
+  let h='<svg id="evsvg" viewBox="0 0 '+W+' '+H+'" width="100%" height="'+H+
+    '" style="background:#211f1c;border-radius:6px;display:block">';
+  h+='<defs><clipPath id="ctop"><rect x="0" y="0" width="'+W+'" height="'+(H/2)+
+    '"/></clipPath><clipPath id="cbot"><rect x="0" y="'+(H/2)+'" width="'+W+
+    '" height="'+(H/2)+'"/></clipPath></defs>';
+  h+='<path d="'+area+'" fill="#d6d4cf" clip-path="url(#ctop)"/>';
+  h+='<path d="'+area+'" fill="#111008" clip-path="url(#cbot)"/>';
+  h+='<line x1="0" y1="'+(H/2)+'" x2="'+W+'" y2="'+(H/2)+
+    '" stroke="#5a5751" stroke-width="1"/>';
+  h+='<path d="'+d+'" fill="none" stroke="#9a978f" stroke-width="1.5"/>';
+  if(idx!=null&&idx>=1){const mx=X(Math.min(idx-1,n-1)).toFixed(1);
+    h+='<line x1="'+mx+'" y1="0" x2="'+mx+'" y2="'+H+
+      '" stroke="var(--accent)" stroke-width="1.5"/>';}
+  h+='<rect id="evhit" x="0" y="0" width="'+W+'" height="'+H+
+    '" fill="transparent" style="cursor:crosshair"/>';
   return h+'</svg>';
 }
-function uciRow(name,info){
-  info=info||{};
-  const pv=(info.pv||[]).slice(0,12).join(" ");
-  return '<tr><td style="text-align:left">'+name+'</td><td>'+(info.depth!=null?info.depth:"")+
-    '</td><td>'+fmtScore(info)+'</td><td>'+(info.time!=null?(info.time/1000).toFixed(1)+"s":"")+
-    '</td><td>'+(info.nodes!=null?info.nodes.toLocaleString():"")+
-    '</td><td class="small" style="text-align:left">'+pv+'</td></tr>';
+function wireChart(scores){
+  const svg=document.getElementById("evsvg");if(!svg)return;
+  const tip=document.getElementById("tip"),n=scores.length;
+  const hit=document.getElementById("evhit");
+  const plyAt=e=>{const r=svg.getBoundingClientRect();
+    return Math.round((e.clientX-r.left)/r.width*(n-1));};
+  hit.onmousemove=e=>{const i=Math.max(0,Math.min(n-1,plyAt(e)));
+    const s=scores[i];
+    tip.textContent="ply "+(i+1)+"  "+(s==null?"\\u2014":
+      ((s>0?"+":"")+(s/100).toFixed(2)));
+    tip.style.display="block";
+    tip.style.left=(e.clientX+12)+"px";tip.style.top=(e.clientY-26)+"px";};
+  hit.onmouseleave=()=>{tip.style.display="none";};
+  hit.onclick=e=>{const i=Math.max(0,Math.min(n-1,plyAt(e)));V.go(i+1);};
 }
-function uciTable(winfo,binfo,wname,bname){
-  let h='<table><tr><th style="text-align:left">engine</th><th>depth</th><th>score</th>'+
-    '<th>time</th><th>nodes</th><th style="text-align:left">pv</th></tr>';
-  return h+uciRow(wname,winfo)+uciRow(bname,binfo)+'</table>';
+function moveTable(moves,idx){
+  let h='<div class="mvtbl"><table><tbody>';
+  for(let i=0;i<moves.length;i+=2){
+    h+='<tr><td class="num">'+(i/2+1)+'.</td>'+
+      '<td class="'+(idx===i+1?'cur':'')+'" onclick="V.go('+(i+1)+')">'+moves[i]+'</td>'+
+      '<td class="'+(idx===i+2?'cur':'')+'" onclick="V.go('+(i+2)+')">'+
+        (moves[i+1]||"")+'</td></tr>';}
+  return h+'</tbody></table></div>';
 }
-function viewer(el,data,live){
-  let idx=data.fens.length-1;
-  function render(){
-    let h='<div class="wrap"><div>'+boardHtml(data.fens[idx]);
-    h+='<div><button onclick="V.go(0)">&#9198;</button><button onclick="V.go(V.idx-1)">&#9664;</button>';
-    h+='<button onclick="V.go(V.idx+1)">&#9654;</button><button onclick="V.go(1e9)">&#9197;</button> ';
-    h+='<span class="small">ply '+idx+'/'+(data.fens.length-1)+'</span></div>';
-    if(live)h+='<div class="small">clock W '+live.wtime+'s &middot; B '+live.btime+'s</div>';
-    if(live)h+='<div class="small">eval W '+fmtScore(live.winfo)+' &middot; B '+fmtScore(live.binfo)+'</div>';
-    h+='</div><div><b>'+data.white+'</b> vs <b>'+data.black+'</b>';
-    if(data.result)h+=' &mdash; '+data.result+' <span class="small">('+data.reason+')</span>';
-    h+='<div id="moves">';
-    data.moves.forEach((m,i)=>{h+='<span class="mv'+(i===idx-1?" cur":"")+'" onclick="V.go('+(i+1)+')">'+
-      (i%2==0?((i/2+1)+". "):"")+m+'</span> ';});
-    h+='</div></div></div>';
-    if(data.scores)h+='<div style="margin-top:10px"><div class="small">evaluation, white perspective (green line = shown ply)</div>'+scoreGraph(data.scores,idx)+'</div>';
-    el.innerHTML=h;
+function renderBoardCol(){
+  const d=UI.data;if(!d){document.getElementById("boardcol").innerHTML="";return;}
+  const last=d.fens.length-1;
+  if(UI.follow||UI.idx==null||UI.idx>last)UI.idx=last;
+  const idx=UI.idx,live=UI.live;
+  const turnW=d.fens[idx].split(" ")[1]==="w";
+  let h=playerBar(d.black,false,live?live.btime:null,
+    live?live.binfo:undefined,live&&idx===last&&!turnW);
+  h+=boardHtml(d.fens[idx]);
+  h+=playerBar(d.white,true,live?live.wtime:null,
+    live?live.winfo:undefined,live&&idx===last&&turnW);
+  h+='<div class="ctrl"><button onclick="V.go(0)">\\u23EE</button>'+
+    '<button onclick="V.go(UI.idx-1)">\\u25C0</button>'+
+    '<button onclick="V.go(UI.idx+1)">\\u25B6</button>'+
+    '<button onclick="V.go(1e9)">\\u23ED</button>'+
+    '<span class="ply">'+idx+' / '+last+
+    (UI.follow&&live?'  \\u00B7 following':'')+'</span></div>';
+  if(d.result)h+='<div class="card" style="text-align:center"><b>'+d.result+
+    '</b> <span class="small">'+(d.reason||"")+'</span></div>';
+  if(d.scores&&d.scores.length){
+    h+='<div class="card"><h3>Evaluation</h3>'+evalChart(d.scores,idx)+'</div>';}
+  document.getElementById("boardcol").innerHTML=h;
+  if(d.scores)wireChart(d.scores);
+  const cur=document.querySelector(".mvtbl .cur");
+  if(cur&&UI.follow)cur.scrollIntoView({block:"nearest"});
+}
+window.V={go:i=>{const d=UI.data;if(!d)return;
+  const last=d.fens.length-1;
+  UI.idx=Math.max(0,Math.min(last,i));
+  UI.follow=UI.idx>=last;
+  renderBoardCol();renderPanel();}};
+function setTab(t){UI.tab=t;renderPanel();}
+function renderPanel(){
+  const s=UI.state;if(!s)return;
+  const tabs=[["standings","Standings"],["cross","Crosstable"],
+    ["games","Games"],["engine","Engine"],["moves","Moves"]];
+  let h='<div class="tabs">'+tabs.map(t=>'<div class="tab'+
+    (UI.tab===t[0]?' on':'')+'" onclick="setTab(\\''+t[0]+'\\')">'+t[1]+
+    '</div>').join("")+'</div><div class="card">';
+  if(UI.tab==="standings"){
+    h+='<h3>Standings</h3><table><thead><tr><th>#</th><th class="l">Engine</th>'+
+      '<th>Elo</th><th>G</th><th>W</th><th>L</th><th>D</th><th>%</th></tr></thead><tbody>';
+    s.engines.forEach((e,i)=>{h+='<tr><td>'+(i+1)+'</td><td class="l">'+e.name+
+      '</td><td><b>'+e.elo+'</b></td><td>'+e.games+'</td><td class="win">'+e.wins+
+      '</td><td class="loss">'+e.losses+'</td><td>'+e.draws+'</td><td>'+e.pct+
+      '</td></tr>';});
+    h+='</tbody></table>';
+  }else if(UI.tab==="cross"){
+    h+='<h3>Crosstable <span class="small">(row vs column, both colors: W-L-D)</span></h3>'+
+      '<div style="overflow-x:auto"><table><thead><tr><th></th>';
+    s.engines.forEach(e=>h+='<th>'+e.name.replace("Zimua ","")+'</th>');
+    h+='</tr></thead><tbody>';
+    s.engines.forEach(r=>{h+='<tr><th class="l">'+r.name+'</th>';
+      s.engines.forEach(c=>{if(r.name===c.name){h+='<td>\\u2014</td>';return;}
+        const a=s.pairwise[r.name+"|"+c.name]||{w:0,l:0,d:0};
+        const b=s.pairwise[c.name+"|"+r.name]||{w:0,l:0,d:0};
+        const W=a.w+b.l,L=a.l+b.w,D=a.d+b.d;
+        h+='<td>'+((W+L+D)?W+'-'+L+'-'+D:'')+'</td>';});
+      h+='</tr>';});
+    h+='</tbody></table></div>';
+  }else if(UI.tab==="games"){
+    h+='<h3>Games <a style="float:right" href="/pgn/all">all PGN \\u2B07</a></h3>'+
+      '<div style="max-height:420px;overflow-y:auto"><table><thead>'+
+      '<tr><th>#</th><th class="l">White</th><th class="l">Black</th>'+
+      '<th>Result</th><th></th></tr></thead><tbody>';
+    s.games.slice().reverse().forEach(g=>{
+      h+='<tr><td>'+(g.id+1)+'</td><td class="l">'+g.white+'</td><td class="l">'+
+        g.black+'</td><td title="'+(g.reason||"")+'">'+(g.result||"\\u2026")+
+        '</td><td><a href="/game/'+g.id+'">view</a></td></tr>';});
+    h+='</tbody></table></div>';
+  }else if(UI.tab==="engine"){
+    h+='<h3>Engine output</h3>';
+    if(UI.live){
+      [["\\u25CB",UI.live.white,UI.live.winfo],
+       ["\\u25CF",UI.live.black,UI.live.binfo]].forEach(x=>{
+        const inf=x[2]||{};
+        h+='<div style="margin-bottom:10px"><b>'+x[0]+' '+x[1]+'</b> '+
+          '<span class="small">depth '+(inf.depth!=null?inf.depth:"\\u2014")+
+          ' \\u00B7 '+fmtScore(inf)+
+          ' \\u00B7 '+(inf.nodes!=null?inf.nodes.toLocaleString()+" nodes":"")+
+          (inf.nps!=null?' \\u00B7 '+Math.round(inf.nps/1000)+"k nps":"")+
+          '</span><div class="pv">'+(inf.pv||[]).slice(0,14).join(" ")+
+          '</div></div>';});
+    }else h+='<div class="small">no live game</div>';
+  }else if(UI.tab==="moves"){
+    h+='<h3>Moves</h3>'+(UI.data?moveTable(UI.data.moves,UI.idx):"");
   }
-  window.V={go:i=>{idx=Math.max(0,Math.min(data.fens.length-1,i));window.V.idx=idx;render();},idx:idx};
-  render();
+  h+='</div>';
+  document.getElementById("panelcol").innerHTML=h;
 }
 async function dash(){
   const s=await (await fetch("/api/state")).json();
-  document.getElementById("tname").textContent=s.name+" \\u00B7 "+s.tc;
-  let h="";
-  const doneGames=s.games.filter(g=>g.result).length;
-  h+='<p>'+doneGames+' / '+s.total_games+' games'+(s.done?' \\u2014 FINISHED':'')+'</p>';
-  if(s.live){h+='<h2>Live: game '+(s.live.id+1)+'</h2><div id="live"></div>'+
-    '<h3>Search output</h3><div id="uci"></div>';}
-  h+='<h2>Standings</h2><table><tr><th>#</th><th>engine</th><th>elo</th><th>games</th><th>+</th><th>&minus;</th><th>=</th><th>score%</th></tr>';
-  s.engines.forEach((e,i)=>{h+='<tr><td>'+(i+1)+'</td><td>'+e.name+'</td><td>'+e.elo+'</td><td>'+e.games+
-    '</td><td>'+e.wins+'</td><td>'+e.losses+'</td><td>'+e.draws+'</td><td>'+e.pct+'</td></tr>';});
-  h+='</table>';
-  h+='<h2>Crosstable <span class="small">(row engine vs column engine, both colors: W-L-D)</span></h2>';
-  h+='<table><tr><th></th>';s.engines.forEach(e=>h+='<th>'+e.name.replace("Zimua ","")+'</th>');h+='</tr>';
-  s.engines.forEach(r=>{h+='<tr><th>'+r.name+'</th>';
-    s.engines.forEach(c=>{if(r.name===c.name){h+='<td>&mdash;</td>';return;}
-      const a=s.pairwise[r.name+"|"+c.name]||{w:0,l:0,d:0};  // row as white
-      const b=s.pairwise[c.name+"|"+r.name]||{w:0,l:0,d:0};  // row as black
-      const W=a.w+b.l,L=a.l+b.w,D=a.d+b.d;
-      h+='<td>'+((W+L+D)?W+'-'+L+'-'+D:'')+'</td>';});
-    h+='</tr>';});
-  h+='</table>';
-  h+='<h2>Games</h2><table><tr><th>#</th><th>white</th><th>black</th><th>result</th><th>reason</th><th>plies</th><th></th></tr>';
-  s.games.slice().reverse().forEach(g=>{h+='<tr><td>'+(g.id+1)+'</td><td>'+g.white+'</td><td>'+g.black+
-    '</td><td>'+(g.result||"...")+'</td><td class="small">'+(g.reason||"")+'</td><td>'+g.plies+
-    '</td><td><a href="/game/'+g.id+'">view</a> <a href="/pgn/'+g.id+'">pgn</a></td></tr>';});
-  h+='</table><p><a href="/pgn/all">download all games (PGN)</a></p>';
-  document.getElementById("content").innerHTML=h;
-  if(s.live){viewer(document.getElementById("live"),
-    {fens:s.live.fens,moves:s.live.moves,white:s.live.white,black:s.live.black,
-     result:null,scores:s.live.scores},s.live);
-    document.getElementById("uci").innerHTML=
-      uciTable(s.live.winfo,s.live.binfo,s.live.white,s.live.black);}
+  UI.state=s;
+  document.getElementById("sub").textContent=s.name+" \\u00B7 "+s.tc;
+  const done=s.games.filter(g=>g.result).length;
+  document.getElementById("prog").style.width=
+    (s.total_games?100*done/s.total_games:0)+"%";
+  document.getElementById("cnt").innerHTML=done+" / "+s.total_games+
+    (s.done?' <span class="badge">FINISHED</span>':"");
+  if(s.live){
+    const key="live"+s.live.id;
+    if(UI.key!==key){UI.key=key;UI.follow=true;UI.idx=null;}
+    UI.live=s.live;
+    UI.data={fens:s.live.fens,moves:s.live.moves,white:s.live.white,
+      black:s.live.black,result:null,scores:s.live.scores};
+  }else{UI.live=null;if(UI.key&&UI.key.startsWith("live"))UI.data=null;}
+  renderBoardCol();renderPanel();
 }
 async function gamePage(id){
   const d=await (await fetch("/api/game/"+id)).json();
-  document.getElementById("content").innerHTML=
-    '<p><a href="/">&larr; back to tournament</a></p><div id="g"></div>';
-  viewer(document.getElementById("g"),d,null);
+  document.getElementById("sub").innerHTML=
+    '<a href="/">\\u2190 back to tournament</a>';
+  document.getElementById("cnt").textContent="game "+(+id+1);
+  UI.key="game"+id;UI.data=d;UI.live=null;UI.follow=false;UI.idx=0;
+  UI.tab="moves";UI.state={engines:[],pairwise:{},games:[]};
+  renderBoardCol();renderPanel();
 }
 const path=location.pathname;
 if(path.startsWith("/game/")){gamePage(path.split("/")[2]);}
