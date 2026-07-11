@@ -236,7 +236,7 @@ def play_game(game_id, white, black, opening, cfg):
             result = outcome.result()
             reason = outcome.termination.name.lower().replace("_", " ")
             break
-        if len(moves) >= cfg["max_plies"]:
+        if cfg["adjudicate"] and len(moves) >= cfg["max_plies"]:
             result, reason = "1/2-1/2", "adjudicated: max game length"
             break
 
@@ -276,6 +276,9 @@ def play_game(game_id, white, black, opening, cfg):
         update_live()
 
         # Score adjudication (both engines' views, white perspective).
+        # With --no-adjudication, games run to a natural finish only.
+        if not cfg["adjudicate"]:
+            continue
         ws = white.last_score
         bs = -black.last_score if black.last_score is not None else None
         if ws is not None and bs is not None:
@@ -707,6 +710,12 @@ def main():
                     help="optional hard cap per move, seconds (0 = off; "
                          "enforced via UCI stop)")
     ap.add_argument("--max-plies", type=int, default=350)
+    ap.add_argument("--no-adjudication", action="store_true",
+                    help="disable all adjudication (win/draw by engine "
+                         "score agreement and the max-game-length cap); "
+                         "every game plays to a natural finish — checkmate, "
+                         "stalemate, draw by rule, flag fall, illegal move, "
+                         "or crash")
     ap.add_argument("--book-seed", type=int, default=1)
     ap.add_argument("--order-seed", type=int, default=0,
                     help="seed for the play order of games (0 = pick a "
@@ -749,7 +758,7 @@ def main():
         "iterations": args.iterations, "base_time": args.base_time,
         "increment": args.increment, "move_cap": args.move_cap,
         "max_plies": args.max_plies, "book_seed": args.book_seed,
-        "order_seed": order_seed,
+        "order_seed": order_seed, "adjudicate": not args.no_adjudication,
     }
 
     games = []
