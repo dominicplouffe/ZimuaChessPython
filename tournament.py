@@ -500,7 +500,10 @@ button{background:#333;color:#ddd;border:1px solid #555;padding:4px 12px;margin:
 <h1>Zimua Tournament <span class="small" id="tname"></span></h1>
 <div id="content"></div>
 <script>
-const WHITE_GLYPH={p:"\\u265F",n:"\\u265E",b:"\\u265D",r:"\\u265C",q:"\\u265B",k:"\\u265A"};
+// \\uFE0E forces text (not emoji) presentation so CSS colors apply on
+// mobile — iOS otherwise renders chess glyphs as emoji.
+const WHITE_GLYPH={p:"\\u265F\\uFE0E",n:"\\u265E\\uFE0E",b:"\\u265D\\uFE0E",
+  r:"\\u265C\\uFE0E",q:"\\u265B\\uFE0E",k:"\\u265A\\uFE0E"};
 function boardHtml(fen){
   let rows=fen.split(" ")[0].split("/"),h='<div class="board">';
   for(let r=0;r<8;r++){let f=0;
@@ -584,12 +587,14 @@ async function dash(){
   s.engines.forEach((e,i)=>{h+='<tr><td>'+(i+1)+'</td><td>'+e.name+'</td><td>'+e.elo+'</td><td>'+e.games+
     '</td><td>'+e.wins+'</td><td>'+e.losses+'</td><td>'+e.draws+'</td><td>'+e.pct+'</td></tr>';});
   h+='</table>';
-  h+='<h2>Crosstable <span class="small">(row engine as white vs column engine: W-L-D)</span></h2>';
+  h+='<h2>Crosstable <span class="small">(row engine vs column engine, both colors: W-L-D)</span></h2>';
   h+='<table><tr><th></th>';s.engines.forEach(e=>h+='<th>'+e.name.replace("Zimua ","")+'</th>');h+='</tr>';
   s.engines.forEach(r=>{h+='<tr><th>'+r.name+'</th>';
     s.engines.forEach(c=>{if(r.name===c.name){h+='<td>&mdash;</td>';return;}
-      const pw=s.pairwise[r.name+"|"+c.name];
-      h+='<td>'+(pw?pw.w+'-'+pw.l+'-'+pw.d:'')+'</td>';});
+      const a=s.pairwise[r.name+"|"+c.name]||{w:0,l:0,d:0};  // row as white
+      const b=s.pairwise[c.name+"|"+r.name]||{w:0,l:0,d:0};  // row as black
+      const W=a.w+b.l,L=a.l+b.w,D=a.d+b.d;
+      h+='<td>'+((W+L+D)?W+'-'+L+'-'+D:'')+'</td>';});
     h+='</tr>';});
   h+='</table>';
   h+='<h2>Games</h2><table><tr><th>#</th><th>white</th><th>black</th><th>result</th><th>reason</th><th>plies</th><th></th></tr>';
