@@ -402,7 +402,13 @@ def rebuild_standings(cfg, games):
 # ---------------------------------------------------------------------------
 
 def build_schedule(cfg):
-    """List of (white_idx, black_idx, opening) — deterministic, resumable."""
+    """List of (white_idx, black_idx, opening) — deterministic, resumable.
+
+    Openings are assigned per pairing from a book shuffled by book_seed.
+    If order_seed is set, the play order of the games is shuffled by it
+    (deterministically, so resume still maps game id -> pairing stably)
+    instead of the fixed round-robin order.
+    """
     n = len(cfg["engines"])
     book = list(OPENINGS)
     random.Random(cfg["book_seed"]).shuffle(book)
@@ -415,6 +421,8 @@ def build_schedule(cfg):
                 k += 1
                 schedule.append((i, j, opening))
                 schedule.append((j, i, opening))
+    if cfg.get("order_seed"):
+        random.Random(cfg["order_seed"]).shuffle(schedule)
     return schedule
 
 
@@ -700,6 +708,10 @@ def main():
                          "enforced via UCI stop)")
     ap.add_argument("--max-plies", type=int, default=350)
     ap.add_argument("--book-seed", type=int, default=1)
+    ap.add_argument("--order-seed", type=int, default=0,
+                    help="seed for the play order of games (0 = pick a "
+                         "fresh random order per tournament; the chosen "
+                         "seed is saved so resuming keeps the same order)")
     ap.add_argument("--host", default="127.0.0.1",
                     help="address to bind the web UI to (default localhost "
                          "only; use your LAN IP like 192.168.1.20, or "
@@ -716,19 +728,35 @@ def main():
     out_dir = os.path.join(root, "tournaments", args.name)
     os.makedirs(os.path.join(out_dir, "games"), exist_ok=True)
 
+    state_fp = os.path.join(out_dir, "state.json")
+    saved = None
+    if os.path.exists(state_fp):
+        with open(state_fp) as f:
+            saved = json.load(f)
+
+    # Resolve the play-order seed: reuse the saved one when resuming, honor
+    # an explicit --order-seed if given, otherwise pick a fresh random seed
+    # so each new tournament plays its games in a different order.
+    if saved is not None:
+        order_seed = saved["config"].get("order_seed", 0)
+    elif args.order_seed:
+        order_seed = args.order_seed
+    else:
+        order_seed = random.SystemRandom().randrange(1, 2 ** 31 - 1)
+
     cfg = {
         "name": args.name, "engines": engines,
         "iterations": args.iterations, "base_time": args.base_time,
         "increment": args.increment, "move_cap": args.move_cap,
         "max_plies": args.max_plies, "book_seed": args.book_seed,
+        "order_seed": order_seed,
     }
 
     games = []
-    state_fp = os.path.join(out_dir, "state.json")
-    if os.path.exists(state_fp):
-        with open(state_fp) as f:
-            saved = json.load(f)
-        if saved["config"] != cfg:
+    if saved is not None:
+        # Compare only the fields the saved config carries, so tournaments
+        # created before order_seed existed still resume cleanly.
+        if {k: cfg.get(k) for k in saved["config"]} != saved["config"]:
             sys.exit("tournaments/%s exists with a different config; "
                      "pick a new --name" % args.name)
         games = saved["games"]
@@ -751,8 +779,8 @@ def main():
 
     server = ThreadingHTTPServer((args.host, args.port),
                                  make_handler(cfg, out_dir, games))
-    print("tournament '%s': %d engines, %d games, TC %s" % (
-        args.name, n, total, STATE["tc"]))
+    print("tournament '%s': %d engines, %d games, TC %s (order seed %d)" % (
+        args.name, n, total, STATE["tc"], cfg["order_seed"]))
     print("watch at  http://%s:%d" % (
         "127.0.0.1" if args.host == "0.0.0.0" else args.host,
         args.port), flush=True)
