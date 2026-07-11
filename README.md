@@ -47,9 +47,11 @@ python main.py
 
 That starts the UCI loop. Point any UCI GUI (CuteChess, Arena, Banksia,
 lichess-bot, ...) at `main.py` with Python as the interpreter — or better,
-at the `ziuma.sh` wrapper, which runs the engine under PyPy when installed
-(`brew install pypy3`). PyPy searches ~3× faster, worth about two extra
-plies and a measured **+269 Elo** over the same code on CPython.
+at the `ziuma.sh` wrapper, which runs the engine under PyPy when `pypy3`
+is on the `PATH` and falls back to `python3` otherwise (paths resolve
+relative to the script, so it works on any machine). PyPy searches ~3×
+faster, worth about two extra plies and a measured **+269 Elo** over the
+same code on CPython.
 
 ### Setting the thinking time
 
@@ -145,9 +147,11 @@ Run a full round-robin between engine versions (or any UCI engines):
 ./tournament.sh night1 --iterations 10 --base-time 10 --increment 0.1
 ```
 
-Then open **http://127.0.0.1:8080** — live board of the current game,
-standings with fitted Elo, W/L/D crosstable, and a replay viewer + PGN
-download for every finished game.
+Then open **http://127.0.0.1:8080** — a live board of the current game
+showing each engine's current evaluation, an evaluation graph, and live
+UCI search output (depth / score / time / nodes / pv); standings with
+fitted Elo; a W/L/D crosstable; and a replay viewer (with the same
+evaluation graph) + PGN download for every finished game.
 
 - Engines come from `engines.json` (`[{"name": ..., "cmd": ...}, ...]`) —
   add any third-party UCI engine by its command.
@@ -156,8 +160,18 @@ download for every finished game.
 - Real clock time control: `--base-time` seconds + `--increment` seconds
   per move, optional `--move-cap` hard per-move limit (enforced via UCI
   `stop`); flag falls forfeit.
+- Game play order is randomized per tournament (so no engine's games are
+  front-loaded). The chosen seed is saved and reused on resume; pass
+  `--order-seed N` to reproduce a specific order.
+- Games may be adjudicated early: a win when both engines agree one side
+  is ≥ +7 pawns for 4 plies, a dead draw when both agree it is ≈ level
+  (±0.15) for 8 plies after move 50, and a draw at the `--max-plies` cap
+  (default 350). Pass `--no-adjudication` to disable all of that and play
+  every game to a natural finish (checkmate, stalemate, draw by rule,
+  flag fall, illegal move, or crash).
 - Runs detached in the background; stop with
-  `kill $(cat tournaments/<name>/pid)`. Rerunning the same name resumes.
+  `kill $(cat tournaments/<name>/pid)`. Rerunning the same name resumes
+  (re-pass the same flags, including `--no-adjudication` if used).
 - Web UI binds to localhost by default; pass `--host <your LAN IP>` (e.g.
   `--host 192.168.0.19`) or `--host 0.0.0.0` to watch from other devices
   on your network. There is no authentication — only use it on networks
