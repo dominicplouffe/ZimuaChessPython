@@ -86,21 +86,30 @@ runs) — the per-eval key construction and dict lookups cost more than the
 terms they cache. Root cause: after E2 v1's revert the eval has no
 expensive scan left; pawn/shield terms are already a handful of bit ops
 under PyPy. Premise invalid until the eval grows heavy terms again.
+Re-confirmed 2026-07-11 night ("V2", `dead/v2-pawn-eval-cache`): both an
+undo-stack incremental design (0.80–0.93× nps) and a two-int-compare
+memoized design (0.84–0.95× nps) benchmarked slower than just running
+the passer loop every eval. Consider this door closed.
 
 ### Tier 2 — Search efficiency (fewer nodes = more depth)
 
 Our node rate is fixed by Python; the wins come from searching *fewer* nodes.
 
-**S1+S2. Reverse futility + futility pruning** — ❌ **tried twice and reverted 2026-07-11**
+**S1+S2. Reverse futility + futility pruning** — ✅ **DONE on the third
+attempt 2026-07-11 (v1.7 branch, "V3")** — *measured: +61 Elo*
 v1 with the full evaluator as the static: −5 Elo (300 games) — 43% node
 reduction confirmed, but the interior-node eval calls cost as much time as
 they saved. v2 with a cheap material-only `fast_eval`: **−42 Elo (300
 games, CI −78..−6, REGRESSION)** — the cheap eval's blindness to pawn/king
 terms (±100cp here) made pruning decisions confidently wrong and fed bad
-scores into the TT. **Structural finding:** eval-based pruning needs a
-static eval that is simultaneously fast and accurate; this engine's Python
-eval can be either but not both. Revisit only after an eval-speed overhaul
-(e.g. pawn hash E6 making the full eval cheap enough).
+scores into the TT. v3 (2026-07-11 night session): prune **only at non-PV
+nodes** (zero-width windows) — RFP at depth ≤ 3 when `static − 100·depth ≥
+beta`, frontier futility at depth ≤ 2 skipping quiets when `static +
+130·depth ≤ alpha` (always searching one legal move so mate scores stay
+exact). Match #31 vs v1.6: **+144 −92 =64 over 300 games, 58.7%, +61 Elo
+(95% CI +26..+97), LOS 100% — GAIN.** The non-PV guard (and the cheaper
+post-shield eval) is what the v1 attempt was missing. Margins are untuned
+SPSA fodder.
 
 **S3. Aspiration windows** — ✅ **DONE 2026-07-11, shipped in v1.3** — *measured: +45 Elo*
 ±40cp window around the previous iteration's score, reopening the failed
@@ -212,6 +221,22 @@ project, not an increment.
 | S5 | Countermove (+ qsearch check evasions) | ❌ +9 unprovable alone; batch −12, both reverted |
 | E6 | Eval caches / pawn hash | ❌ −45% endgame nps, reverted (eval already cheap) |
 
+**v1.7 idea-branch session (2026-07-11 night, from the research dossier):**
+
+| ID | Item | Outcome |
+|----|------|---------|
+| T4 | match.py `--nodes` (fixed-node, scheduler-immune matches) | ✅ merged to v1.7 (harness only; eval-shape tests only, blind to speed) |
+| V3 | S1+S2 third attempt: RFP + frontier futility, non-PV only | ✅ **+61 (CI +26..+97), 300 games — GAIN**, in v1.7 |
+| V2 | Pawn-eval caching (incremental + memoized designs) | ❌ 0.80–0.95× nps in both designs, dead (E6's lesson generalizes) |
+| N4 | Log-formula LMR + history vote | ❌ +18 pooled alone (CI ~−6..+42, unprovable); capstone with V3 measured −10 vs V3's +61 → harmful interaction with futility, reverted |
+| N3 | Two-generation TT (no more clear-on-full) | ⏸ unmeasurable at 100ms (table never fills); branch `idea/n3-tt-replacement-longTC`, revisit at long TC |
+
+Session lessons: (4) two prunings of the same move class don't compose —
+gate every batch on a combined capstone; (5) freeze match candidates as
+file copies, never run the working tree (branch switches corrupt matches
+on engine restart); (6) benchmark speed claims with a SAME-TREE fixed-depth
+bench and a self-vs-self noise floor before spending a match on them.
+
 **Meta-lessons of the session** (read before attempting more):
 1. In this engine at ~100ms/move, anything that adds per-node or per-eval
    cost lost every time; the two wins that shipped (aspiration windows,
@@ -231,7 +256,7 @@ project, not an increment.
 
 | Item | Notes |
 |------|-------|
-| **Fix match methodology first** | Expand match.py's opening book to 100+ lines with random sampling — twin-match amplification and small-book correlation currently make single-constant tuning unmeasurable. Prerequisite for any further tuning |
+| **T1 Texel tuning on the matches/ archive** | Highest expected value in the dossier: fit PSTs/passers/values by logistic regression on own games (+ Stockfish-labeled positions), zero runtime cost. The `--nodes` match mode (T4) exists to validate the result cheaply |
 | U1 MultiPV | Analysis usability; no strength claim, no per-node cost |
 | U5 Smarter time management | Needs clock-TC support in match.py first (movetime matches can't measure it) |
 | Value tuning of existing terms | PASSED_/SHIELD_ magnitudes are guesses that happened to win; a systematic sweep could add real Elo without new cost |
