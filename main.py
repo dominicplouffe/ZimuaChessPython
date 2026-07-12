@@ -977,6 +977,19 @@ class Searcher:
                 if e_flag == TT_UPPER and score <= alpha:
                     return score
 
+        # Reverse futility pruning (third attempt — see ROADMAP S1+S2).
+        # The earlier failures needed an eval that was fast AND accurate;
+        # since the pawn score became incremental, the full evaluate() is
+        # pure arithmetic, so pruning decisions use the real eval for free.
+        # Non-PV nodes only (zero-width window), low depth, not in check.
+        static = None
+        if (not in_check and ply > 0 and beta - alpha == 1
+                and beta < MATE_BOUND and alpha > -MATE_BOUND):
+            if depth <= 3:
+                static = pos.evaluate()
+                if static - 100 * depth >= beta:
+                    return static
+
         # Null-move pruning.
         if (allow_null and not in_check and depth >= 3 and ply > 0
                 and pos.phase > 0 and beta < MATE_BOUND):
@@ -1013,6 +1026,15 @@ class Searcher:
             scored.append((key, m))
         scored.sort(reverse=True)
 
+        # Frontier futility: at depth 1-2 on a non-PV node with the static
+        # eval hopelessly below alpha, quiet moves cannot raise it.
+        futile = False
+        if (depth <= 2 and not in_check and ply > 0 and beta - alpha == 1
+                and -MATE_BOUND < alpha < MATE_BOUND):
+            if static is None:
+                static = pos.evaluate()
+            futile = static + 130 * depth <= alpha
+
         alpha_orig = alpha
         best = -INF
         best_move = 0
@@ -1028,6 +1050,12 @@ class Searcher:
             to = (m >> 7) & 127
             is_quiet = (not (m >> 17) == FLAG_EP and not (m >> 14) & 7
                         and not self.undo_captured(pos))
+
+            # Skip futile quiets once one legal move has been searched
+            # (so mate/stalemate detection stays exact).
+            if futile and is_quiet and legal > 1:
+                pos.unmake()
+                continue
 
             if legal == 1:
                 score = -self.negamax(pos, depth - 1, -beta, -alpha,
@@ -1220,7 +1248,7 @@ class Searcher:
 # UCI protocol
 # ---------------------------------------------------------------------------
 
-VERSION = "1.7-dev"
+VERSION = "1.8-dev"
 ENGINE_NAME = "Zimua " + VERSION
 ENGINE_AUTHOR = "Dominic Plouffe"
 

@@ -83,6 +83,36 @@ opening book to 100+ lines (and consider random book sampling).**
 All single-constant tuning results (#18-25, already quarantined for
 concurrency) were twin matches too — doubly invalid.
 
+## v1.7 idea-branch session (2026-07-11 night)
+
+Workflow change: ideas from the research dossier are developed on `idea/*`
+git branches off the `v1.7` integration branch and merged only on a
+validated win; failures are renamed `dead/*` and kept as records. Match
+candidates run from frozen file copies (never the working tree). match.py
+gained `--nodes` (T4): fixed-node budgets are scheduler-immune — valid for
+eval-shape/parameter changes only, blind to speed costs.
+
+Benchmarked without a match (speed-only claims, fixed-depth bench with
+SAME-TREE check, self-vs-self noise floor ±4%): **V2 pawn-eval caching —
+dead in both designs.** Undo-stack incremental: 0.80–0.93× nps; memoized
+on the pawn bitboards (two int compares per eval): 0.84–0.95×. E6's
+lesson generalizes: under PyPy the passer loop is cheaper than any
+bookkeeping wrapped around it.
+
+| # | Date | Candidate | Baseline | Games | Result (W-L-D) | Elo (95% CI) | LOS | Verdict | Action taken |
+|---|------|-----------|----------|-------|----------------|--------------|-----|---------|--------------|
+| 31a | 2026-07-11 | N3 two-generation TT, first cut | 1.6 | 78 (aborted) | 22-34-22 | −54 (±~70) | — | flawed candidate | probe of the empty old-generation dict was pure per-node overhead (the TT never fills at 100ms/512MB, so rotation can't fire); guard added, aborted run discarded |
+| 31 | 2026-07-11 | V3 = RFP + frontier futility, non-PV nodes only (S1+S2 third attempt) | 1.6 | 300 | 144-92-64 | **+61 (+26..+97)** | 100% | **GAIN** | merged to v1.7 branch. What changed vs the −5 v1 attempt: prune only at zero-width windows; eval cheaper post-shield-removal |
+| 32 | 2026-07-11 | N4 = log-formula LMR table + history vote | 1.6 | 300 | 121-104-75 | +20 (−14..+54) | 87% | inconclusive | extended (batch 2) |
+| 32b | 2026-07-11 | same, batch 2 (pooled: 600 games, 240-209-151, **+18, ~−6..+42, LOS ~93%**) | 1.6 | 300 | 119-105-76 | +16 (−18..+51) | 83% | inconclusive alone | batched with V3 into the v1.7 capstone (#34) per the extend-once rule |
+| 33 | 2026-07-11 | N3 two-generation TT, fixed | 1.6 | 124 (stopped) | 45-52-27 | −20 (±~55) | — | cannot show benefit at this TC | stopped early by decision-relevance: at 100ms/512MB the table never fills, so the best possible outcome was "no harm". Branch kept (`idea/n3-tt-replacement-longTC`); revisit only with long-TC tournament evidence |
+| 34 | 2026-07-11 | capstone: v1.7 = V3 + N4 combined | 1.6 | 300 | 111-120-69 | **−10 (−45..+24)** | 28% | batch fails its gate | ~70 Elo below V3 alone (≈2.8σ on the difference): N4's deeper reductions interact badly with V3's quiet-move futility (an interaction that already flipped an endgame test). **N4 reverted from v1.7** (branch → dead/); v1.7 engine verified byte-identical to the match-#31 candidate, so #31 stands as v1.7's verdict |
+
+**Lesson (batching):** two individually-positive prunings of the same move
+class (quiets) do not compose — measure combinations before shipping them.
+The capstone gate caught it; ship nothing whose combined form was never
+measured.
+
 ## Decision rules
 
 - **GAIN** (ship + snapshot): 95% CI entirely above zero, **or** LOS ≥ 95%

@@ -182,10 +182,11 @@ MATE_SCORE = 30000
 class EngineProc:
     """One UCI engine subprocess."""
 
-    def __init__(self, path, interpreter, movetime_ms):
+    def __init__(self, path, interpreter, movetime_ms, nodes=None):
         self.path = path
         self.interpreter = interpreter
         self.movetime_ms = movetime_ms
+        self.nodes = nodes  # fixed node budget per move (overrides movetime)
         self.name = path
         self.proc = None
         self.last_score = None  # cp from the mover's perspective
@@ -230,9 +231,15 @@ class EngineProc:
         if moves:
             pos += " moves " + " ".join(moves)
         self.send(pos)
-        self.send("go movetime %d" % self.movetime_ms)
-        lines = self.read_until("bestmove",
-                                timeout=self.movetime_ms / 1000.0 + 10)
+        if self.nodes:
+            self.send("go nodes %d" % self.nodes)
+            # Generous wall-clock allowance: assume the engine manages at
+            # least 1k nps (CPython under load does ~50k).
+            timeout = self.nodes / 1000.0 + 10
+        else:
+            self.send("go movetime %d" % self.movetime_ms)
+            timeout = self.movetime_ms / 1000.0 + 10
+        lines = self.read_until("bestmove", timeout=timeout)
         for line in lines:
             if line.startswith("info") and " score " in line:
                 toks = line.split()
@@ -362,6 +369,13 @@ def main():
     ap.add_argument("--games", type=int, default=20,
                     help="total games (rounded down to pairs); use 200+ for a verdict")
     ap.add_argument("--movetime", type=int, default=100, help="ms per move")
+    ap.add_argument("--nodes", type=int, default=None,
+                    help="fixed node budget per move (overrides --movetime). "
+                         "Scheduler-immune: both engines get identical search "
+                         "budgets, so results are valid even with other load "
+                         "on the machine. Blind to speed costs — only use for "
+                         "eval-shape/parameter changes, and confirm winners "
+                         "with a solo wall-clock match before shipping.")
     ap.add_argument("--max-plies", type=int, default=250)
     ap.add_argument("--pgn", default=None, help="write games to this PGN file")
     ap.add_argument("--book-seed", type=int, default=1,
@@ -384,12 +398,14 @@ def main():
     book = list(OPENINGS)
     random.Random(args.book_seed).shuffle(book)
 
-    e1 = EngineProc(args.e1, args.python1, args.movetime)
-    e2 = EngineProc(e2_path, args.python2, args.movetime)
+    e1 = EngineProc(args.e1, args.python1, args.movetime, args.nodes)
+    e2 = EngineProc(e2_path, args.python2, args.movetime, args.nodes)
     e1.start()
     e2.start()
-    print("match: %s (e1) vs %s (e2), %d games, movetime %dms" %
-          (e1.name, e2.name, args.games // 2 * 2, args.movetime), flush=True)
+    budget = ("nodes %d" % args.nodes) if args.nodes \
+        else ("movetime %dms" % args.movetime)
+    print("match: %s (e1) vs %s (e2), %d games, %s" %
+          (e1.name, e2.name, args.games // 2 * 2, budget), flush=True)
 
     results = []
     pgn_games = []

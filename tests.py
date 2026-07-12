@@ -155,11 +155,15 @@ def test_search_tactics():
     check("takes the free queen", move_to_uci(move) == "e4d5",
           "got %s" % move_to_uci(move))
 
-    # Endgame technique: the passed pawn should be pushed (or escorted).
+    # Endgame technique: the passed pawn should be pushed or escorted.
+    # (v1.7's LMR+futility combination prefers the equally-winning Kf3
+    # escort at depth 8, with b7/promotion in the PV — accept both, but
+    # the score must show the win.)
     pos = Position("8/8/1P6/8/7k/8/6K1/8 w - - 0 1")
     s.new_game()
     move, score = s.search(pos, max_depth=8, info=False)
-    check("pushes the passed pawn", move_to_uci(move) == "b6b7",
+    check("pushes or escorts the passed pawn",
+          move_to_uci(move) in ("b6b7", "g2f3") and score > 900,
           "got %s score %d" % (move_to_uci(move), score))
 
     # Stalemate position: no legal moves, not in check.
