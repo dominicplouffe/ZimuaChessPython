@@ -15,7 +15,6 @@ command or by forcing a fixed number of seconds for every move:
     setoption name ThinkTime value 5
 """
 
-import math
 import time
 import random
 import threading
@@ -848,14 +847,6 @@ TT_EXACT, TT_LOWER, TT_UPPER = 0, 1, 2
 
 ASPIRATION_WINDOW = 40  # initial half-width of the root search window (cp)
 
-# Late-move reductions, precomputed: log(depth) * log(move#) / 2.25.
-# Smoother than the old 1-after-4 / 2-after-12 step function: mild early,
-# progressively deeper late in the move list and at higher depths.
-LMR_TABLE = [[0] * 64 for _ in range(64)]
-for _d in range(1, 64):
-    for _m in range(1, 64):
-        LMR_TABLE[_d][_m] = int(0.5 + math.log(_d) * math.log(_m) / 2.25)
-
 
 class TimeUp(Exception):
     pass
@@ -1072,16 +1063,8 @@ class Searcher:
             else:
                 # Late move reduction for quiet moves.
                 reduction = 0
-                if (depth >= 3 and legal > 3 and is_quiet and not in_check):
-                    reduction = LMR_TABLE[depth if depth < 64 else 63][
-                        legal if legal < 64 else 63]
-                    if reduction:
-                        # Quiets with a strong history record are reduced one
-                        # less: the ordering signal has earned some trust.
-                        if hist[(m & 127) << 7 | to] > 2048:
-                            reduction -= 1
-                        if reduction >= depth:
-                            reduction = depth - 1
+                if (depth >= 3 and legal > 4 and is_quiet and not in_check):
+                    reduction = 1 if legal < 12 else 2
                 score = -self.negamax(pos, depth - 1 - reduction,
                                       -alpha - 1, -alpha, ply + 1, True)
                 if score > alpha:
