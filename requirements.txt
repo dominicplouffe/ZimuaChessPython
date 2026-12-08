@@ -6,6 +6,8 @@
 #   match.py       - engine-vs-engine match runner (required)
 #   tournament.py  - round-robin tournament runner + web UI (required)
 #
+# Training the neural-network eval needs more: see requirements-nnue.txt.
+#
 # Install into the project venv:
 #   .venv/bin/pip install -r requirements.txt
 

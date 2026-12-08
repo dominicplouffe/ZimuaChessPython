@@ -3,7 +3,16 @@
 Zimua can use a small NNUE-style network (efficiently updatable neural
 network) instead of the hand-crafted eval (PeSTO PSTs + passed pawns) during
 search. The engine (`main.py`) reads the net with the standard library only.
-Training uses PyTorch and numpy, which are installed in `.venv/`.
+Training uses PyTorch and numpy (plus python-chess for Stockfish labelling).
+Install them into the project venv:
+
+```sh
+python3 -m venv .venv
+.venv/bin/pip install -r requirements.txt -r requirements-nnue.txt \
+    --extra-index-url https://download.pytorch.org/whl/cpu
+```
+
+Data generation needs PyPy (`pypy3`) for speed; it needs no packages.
 
 ```
 nnue/datagen.py  --self-play-->  data/<gen>/*.txt  --nnue/train.py-->  nnue/zimua.nnue  -->  main.py

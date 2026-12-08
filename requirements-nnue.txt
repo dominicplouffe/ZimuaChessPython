@@ -1,0 +1,9 @@
+# Extra packages for training Zimua's neural-network evaluation
+# (nnue/train.py). The engine itself still needs none of this.
+#
+# Install into the project venv (CPU-only PyTorch, a much smaller download):
+#   .venv/bin/pip install -r requirements.txt -r requirements-nnue.txt \
+#       --extra-index-url https://download.pytorch.org/whl/cpu
+
+numpy
+torch
