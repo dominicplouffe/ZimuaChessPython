@@ -235,6 +235,13 @@ class ZimuaNet(torch.nn.Module):
     def __init__(self, hidden):
         super().__init__()
         self.hidden = hidden
+        # Quantization-aware training of the output layer: the forward pass
+        # uses out_weight rounded to the engine's 1/QB grid (straight-through
+        # gradient). Rounding only at export time biases the eval by ~10 cp
+        # once neurons saturate, because out_weight is small (|w| ~ 0.2, i.e.
+        # only ~15 grid steps) and the rounding errors of the active neurons
+        # add up instead of cancelling.
+        self.fake_quant = True
         # FT weights: row f = feature f (matches ZNN1 row-major layout)
         self.ft_weight = torch.nn.Parameter(torch.randn(NUM_FEATURES, hidden) * 0.05)
         self.ft_bias = torch.nn.Parameter(torch.full((hidden,), 0.25))
@@ -257,7 +264,10 @@ class ZimuaNet(torch.nn.Module):
         us = s * aw + (1 - s) * ab
         them = s * ab + (1 - s) * aw
         h = torch.cat([us.clamp(0, 1), them.clamp(0, 1)], 1)
-        return h @ self.out_weight + self.out_bias
+        ow = self.out_weight
+        if self.fake_quant:
+            ow = ow + (torch.round(ow * QB) / QB - ow).detach()
+        return h @ ow + self.out_bias
 
     @torch.no_grad()
     def clamp_(self):
@@ -452,6 +462,9 @@ def main():
     ap.add_argument("--lr-min-frac", type=float, default=0.05,
                     help="cosine schedule floor as a fraction of --lr")
     ap.add_argument("--weight-decay", type=float, default=0.0)
+    ap.add_argument("--no-qat", action="store_true",
+                    help="train the output layer in plain float (default: "
+                         "fake-quantize it to the 1/QB grid, see ZimuaNet)")
     ap.add_argument("--wdl", type=float, default=0.3,
                     help="lambda: weight of game result in the target")
     ap.add_argument("--scale", type=float, default=400.0, help="K in sigmoid(cp/K)")
@@ -491,6 +504,7 @@ def main():
     idx_all, stm_all, score_all, res_all = tensors
 
     model = ZimuaNet(args.hidden)
+    model.fake_quant = not args.no_qat
     if args.resume:
         ck = torch.load(args.resume, map_location="cpu")
         if ck.get("hidden") != args.hidden:

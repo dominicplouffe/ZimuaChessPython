@@ -189,13 +189,15 @@ def test_search_tactics(eval_specific=True):
     # A search aborted by its node limit mid-iteration must hand the
     # position back unchanged (datagen records pos.to_fen() after search).
     for fen in ("r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R "
-                "w KQkq - 0 1", START_FEN_FOR_TESTS):
+                "w KQkq - 0 1", START_FEN):
         pos = Position(fen)
         s.new_game()
         s.search(pos, node_limit=3000, info=False)
         check("node-limited search restores the position",
               pos.to_fen() == Position(fen).to_fen() and not pos.undo
-              and pos.hash == pos.compute_hash(),
+              and pos.hash == pos.compute_hash()
+              and (pos.acc_w, pos.acc_b) == (Position(fen).acc_w,
+                                             Position(fen).acc_b),
               pos.to_fen())
 
     # Stalemate position: no legal moves, not in check.
