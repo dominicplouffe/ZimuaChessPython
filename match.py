@@ -188,6 +188,7 @@ class EngineProc:
         self.movetime_ms = movetime_ms
         self.nodes = nodes  # fixed node budget per move (overrides movetime)
         self.name = path
+        self.info = []  # "info string" lines from the handshake (e.g. eval)
         self.proc = None
         self.last_score = None  # cp from the mover's perspective
 
@@ -197,11 +198,20 @@ class EngineProc:
             stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL, text=True, bufsize=1)
         self.send("uci")
-        for line in self.read_until("uciok", timeout=15):
+        lines = self.read_until("uciok", timeout=15)
+        for line in lines:
             if line.startswith("id name "):
                 self.name = line[8:].strip()
         self.send("isready")
-        self.read_until("readyok", timeout=15)
+        lines += self.read_until("readyok", timeout=15)
+        # Engines report setup details such as which evaluation is in use
+        # ("info string eval: NNUE ... (H=32)"); keep them for the log.
+        self.info = []
+        for line in lines:
+            if line.startswith("info string "):
+                text = line[len("info string "):].strip()
+                if text not in self.info:
+                    self.info.append(text)
 
     def send(self, cmd):
         self.proc.stdin.write(cmd + "\n")
@@ -406,6 +416,9 @@ def main():
         else ("movetime %dms" % args.movetime)
     print("match: %s (e1) vs %s (e2), %d games, %s" %
           (e1.name, e2.name, args.games // 2 * 2, budget), flush=True)
+    for tag, eng in (("e1", e1), ("e2", e2)):
+        for text in eng.info or ["(engine reported no info strings)"]:
+            print("  %s %s: %s" % (tag, eng.name, text), flush=True)
 
     results = []
     pgn_games = []
