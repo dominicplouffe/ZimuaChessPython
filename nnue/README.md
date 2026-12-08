@@ -131,6 +131,16 @@ FENs with an independent integer reimplementation of the engine formula
 * Each position is compared with its colour-flipped mirror. The two evals
   must be exactly equal.
 
+### Output scale (`--cp-scale`)
+
+Zimua's search margins (aspiration window, quiescence delta pruning, ...)
+were tuned for the hand-crafted eval. Stockfish-labelled nets learn
+Stockfish's larger centipawn scale, and an unscaled gen1 net lost about
+180 Elo to v1.7 for that reason alone; the same net with its output
+multiplied by 0.75 played level. `--cp-scale F` trains the net to output
+`F x` the label score (the loss is adjusted, so learning is unaffected).
+Match-test the factor; see matches/README.md for the measurements.
+
 ## 3. Where the net goes
 
 The default location is `nnue/zimua.nnue`. Final nets are committed to the

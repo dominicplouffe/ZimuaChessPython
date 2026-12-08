@@ -456,10 +456,10 @@ def evaluate(model, tensors, rows, args):
             sc = score_all[r]
             out = model(idx, stm)
             t = targets(sc, res_all[r], stm, args.wdl, args.scale)
-            p = torch.sigmoid(out * SCALE / args.scale)
+            p = torch.sigmoid(out * SCALE / (args.scale * args.cp_scale))
             tot += float(((p - t).abs() ** args.power).sum())
             n += len(r)
-            preds.append(out * SCALE)
+            preds.append(out * SCALE / args.cp_scale)  # back on the label scale
             scs.append(sc)
     model.train()
     if n == 0:
@@ -493,6 +493,11 @@ def main():
     ap.add_argument("--wdl", type=float, default=0.3,
                     help="lambda: weight of game result in the target")
     ap.add_argument("--scale", type=float, default=400.0, help="K in sigmoid(cp/K)")
+    ap.add_argument("--cp-scale", type=float, default=1.0,
+                    help="the net outputs label_cp * this (default 1.0). Zimua's "
+                         "search margins were tuned for its hand-crafted eval, "
+                         "whose scores are smaller than Stockfish's; see "
+                         "nnue/README.md")
     ap.add_argument("--power", type=float, default=2.0, help="loss exponent (2 = MSE, 2.5 variant)")
     ap.add_argument("--val-frac", type=float, default=0.02)
     ap.add_argument("--out", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "zimua.nnue"))
@@ -561,7 +566,7 @@ def main():
             stm = stm_all[r]
             out = model(idx, stm)
             t = targets(score_all[r], res_all[r], stm, args.wdl, args.scale)
-            p = torch.sigmoid(out * SCALE / args.scale)
+            p = torch.sigmoid(out * SCALE / (args.scale * args.cp_scale))
             loss = ((p - t).abs() ** args.power).mean()
             opt.zero_grad(set_to_none=True)
             loss.backward()
