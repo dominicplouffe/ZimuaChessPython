@@ -15,6 +15,20 @@ import stat
 import sys
 
 
+WRAPPER = """#!/bin/sh
+# Zimua %(version)s UCI engine. Prefers PyPy (~3x faster search); falls back to
+# system Python. Paths resolve relative to this script so it is portable.
+DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+ENGINE="$DIR/zimua-%(version)s.py"
+PYPY=$(command -v pypy3 2>/dev/null)
+[ -z "$PYPY" ] && [ -x /opt/homebrew/bin/pypy3 ] && PYPY=/opt/homebrew/bin/pypy3
+if [ -n "$PYPY" ]; then
+    exec "$PYPY" "$ENGINE"
+fi
+exec python3 "$ENGINE"
+"""
+
+
 def main():
     if len(sys.argv) != 2:
         print(__doc__)
@@ -48,17 +62,12 @@ def main():
 
     # Wrapper script so UCI GUIs (BanksiaGUI, Arena, ...) can register this
     # version as a plain executable engine. Prefers PyPy (~3x faster search),
-    # falls back to system Python; absolute paths because GUI apps don't
-    # inherit Homebrew's PATH.
+    # falls back to system Python. Paths resolve relative to the script so it
+    # works on any machine; Homebrew's PyPy is checked explicitly because GUI
+    # apps on macOS don't inherit Homebrew's PATH.
     wrapper = os.path.join(dst_dir, "zimua-%s.sh" % version)
     with open(wrapper, "w") as f:
-        f.write("#!/bin/sh\n"
-                "PYPY=/opt/homebrew/bin/pypy3\n"
-                'ENGINE="%s"\n'
-                'if [ -x "$PYPY" ]; then\n'
-                '    exec "$PYPY" "$ENGINE"\n'
-                "fi\n"
-                'exec /usr/bin/python3 "$ENGINE"\n' % dst)
+        f.write(WRAPPER % {"version": version})
     os.chmod(wrapper, os.stat(wrapper).st_mode | stat.S_IXUSR | stat.S_IXGRP)
 
     print("froze main.py -> %s (id name Zimua %s)"
