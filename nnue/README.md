@@ -50,6 +50,7 @@ Output goes to `data/gen1/*.txt`, one file per worker. `data/` is gitignored.
 | `--out` | `nnue/zimua.nnue` | Quantized ZNN1 output |
 | `--cache-dir` / `--no-cache` | `<first data dir>/cache` | Location of the preprocessed `.npz` cache |
 | `--check-positions` | 200 | Number of positions in the export self-check |
+| `--no-qat` | off | Train the output layer in plain float instead of fake-quantized (see below) |
 
 The loss is `|sigmoid(out*400/K) - target|^power`, where
 `target = wdl*result_stm + (1-wdl)*sigmoid(score/K)` and `result_stm` is the
@@ -70,6 +71,14 @@ search score:
 * sign agreement
 * Pearson correlation
 * mean absolute error, with each error capped at 2000 cp
+
+**Quantization-aware output layer:** by default the forward pass rounds
+`out_weight` to the engine's 1/QB grid (QB = 64), with a straight-through
+gradient. Trained output weights are small (about 0.2, i.e. only ~15 grid
+steps), so rounding them only at export time biased a real net by ~10 cp on
+average (self-check mean 11 cp, failing). With fake quantization the float
+model already uses the exported values and the remaining error, from the FT
+rounding, is about 1 cp on average. `--no-qat` restores plain float training.
 
 **Export and self-check:** after training, the trainer writes the ZNN1 file.
 It then loads that file with a pure-stdlib loader and evaluates validation
