@@ -147,11 +147,30 @@ Run a full round-robin between engine versions (or any UCI engines):
 ./tournament.sh night1 --iterations 10 --base-time 10 --increment 0.1
 ```
 
-Then open **http://127.0.0.1:8080** — a live board of the current game
-showing each engine's current evaluation, an evaluation graph, and live
-UCI search output (depth / score / time / nodes / pv); standings with
-fitted Elo; a W/L/D crosstable; and a replay viewer (with the same
-evaluation graph) + PGN download for every finished game.
+Then open **http://127.0.0.1:8080** — a broadcast-style viewer
+(`web/tournament.html`):
+
+- **Live board** with animated pieces, last-move and check highlights, an
+  evaluation bar, and arrows for the moving engine's current best move
+  (solid) and what its opponent expected (dashed).
+- **Player cards** with running clocks (red under 10 s), tournament rank,
+  score and Elo, and captured material.
+- **Engine panels** streaming each engine's search as it thinks: eval,
+  depth/seldepth, nodes, speed, time and the principal variation in SAN.
+- **Evaluation / time / depth charts**: hover for details, click to jump to
+  that move.
+- **Move list** in figurine SAN with per-move eval and time; book moves are
+  marked, and big eval swings get `?` / `??`.
+- **Standings** with Elo ± 95% error, W/D/L bars, score as White/Black and
+  recent form; a heat-mapped **crosstable**; a filterable **games** list;
+  **statistics** (results by colour, how games ended, openings, records);
+  the upcoming **schedule**; and a champion podium when the event finishes.
+- **Replay** any finished game (`/#/game/<n>`) with reconstructed clocks
+  and each engine's PV per move, plus PGN download. The PGNs carry
+  cutechess-style `{+0.32/14 1.25s}` move comments.
+- Keyboard: `←/→` step, `↑/↓` first/last, `Space` auto-play, `F` flip,
+  `L` back to live, `?` help. Board themes, arrows, sounds, figurines and
+  coordinates can be changed in settings (⚙).
 
 - Engines come from `engines.json` (`[{"name": ..., "cmd": ...}, ...]`) —
   add any third-party UCI engine by its command.
