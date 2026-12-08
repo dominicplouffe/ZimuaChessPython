@@ -38,7 +38,7 @@ SCALE = 400
 FT_CLAMP = 32767.0 / QA     # round(w*QA) stays within int16
 OUT_CLAMP = 1.98            # round(w*QB) <= 127
 MAGIC = b"ZNN1"
-CACHE_VERSION = 1
+CACHE_VERSION = 2
 
 # piece char -> (rel_color for WHITE perspective, piece type)
 _PIECE = {
@@ -96,18 +96,33 @@ def list_data_files(specs):
 
 
 def cache_key(files, args):
+    """(set_id, key): set_id identifies the file list + options, key also
+    covers the files' sizes/mtimes.  Caches are named train-<set_id>-<key>
+    so a new cache for the same data set can replace its stale ones."""
     h = hashlib.sha1()
     h.update(("v%d|dedup=%d|max=%s|val=%r\n" % (
         CACHE_VERSION, int(args.dedup), args.max_positions, args.val_frac)).encode())
     for p in files:
+        h.update(("%s\n" % p).encode())
+    set_id = h.hexdigest()[:12]
+    for p in files:
         st = os.stat(p)
         h.update(("%s|%d|%d\n" % (p, st.st_size, int(st.st_mtime_ns))).encode())
-    return h.hexdigest()[:16]
+    return set_id, h.hexdigest()[:16]
+
+
+def position_key(fen):
+    """FEN without the halfmove/fullmove counters: board, side to move,
+    castling, en passant.  Used for the train/val split and --dedup, so the
+    same position reached at different move counts is one position."""
+    return " ".join(fen.split()[:4])
 
 
 def is_val_fen(fen, val_frac):
-    """Deterministic, stable split by FEN hash (independent of file order)."""
-    return (zlib.crc32(fen.encode()) % 100000) < int(round(val_frac * 100000))
+    """Deterministic, stable split by position hash (independent of file
+    order and of the move counters)."""
+    return (zlib.crc32(position_key(fen).encode()) % 100000) < \
+        int(round(val_frac * 100000))
 
 
 def parse_files(files, args):
@@ -136,9 +151,10 @@ def parse_files(files, args):
                     bad += 1
                     continue
                 if dedup:
-                    e = seen.get(fen)
+                    pk = position_key(fen)
+                    e = seen.get(pk)
                     if e is None:
-                        seen[fen] = [sc, rs, 1]
+                        seen[pk] = [sc, rs, 1]
                         n += 1
                     else:
                         e[0] += sc
@@ -210,9 +226,9 @@ def load_dataset(args):
     files = list_data_files(args.data)
     if not files:
         sys.exit("no data files found for %r" % (args.data,))
-    key = cache_key(files, args)
+    set_id, key = cache_key(files, args)
     cache_dir = args.cache_dir or os.path.join(os.path.dirname(files[0]), "cache")
-    cache_path = os.path.join(cache_dir, "train-%s.npz" % key)
+    cache_path = os.path.join(cache_dir, "train-%s-%s.npz" % (set_id, key))
     if not args.no_cache and os.path.exists(cache_path):
         z = np.load(cache_path)
         data = {k: z[k] for k in z.files}
@@ -225,6 +241,15 @@ def load_dataset(args):
         np.savez(tmp, **data)
         os.replace(tmp, cache_path)
         print("wrote cache %s" % cache_path, flush=True)
+        # Drop stale caches of the same data set (e.g. written while
+        # datagen was still appending); other data sets' caches are kept.
+        for old in glob.glob(os.path.join(cache_dir, "train-%s-*.npz" % set_id)):
+            if os.path.abspath(old) != os.path.abspath(cache_path):
+                try:
+                    os.remove(old)
+                    print("removed stale cache %s" % old, flush=True)
+                except OSError:
+                    pass
     return data
 
 
@@ -476,7 +501,7 @@ def main():
     ap.add_argument("--threads", type=int, default=1)
     ap.add_argument("--max-positions", type=int, default=0)
     ap.add_argument("--seed", type=int, default=1)
-    ap.add_argument("--dedup", action="store_true", help="merge identical FENs (mean score/result)")
+    ap.add_argument("--dedup", action="store_true", help="merge identical positions, ignoring move counters (mean score/result)")
     ap.add_argument("--cache-dir", default=None, help="default: <first data dir>/cache")
     ap.add_argument("--no-cache", action="store_true")
     ap.add_argument("--check-positions", type=int, default=200)

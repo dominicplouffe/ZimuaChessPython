@@ -18,6 +18,8 @@ command or by forcing a fixed number of seconds for every move:
 """
 
 import os
+import platform
+import re
 import sys
 import struct
 import time
@@ -389,8 +391,21 @@ def load_network(path):
     ft_bias = vals[nft:nft + hidden]
     out_us = vals[nft + hidden:nft + 2 * hidden]
     out_them = vals[nft + 2 * hidden:nft + 3 * hidden]
-    return Network(path, hidden, ft_rows, ft_bias, out_us, out_them,
-                   out_bias)
+    net = Network(path, hidden, ft_rows, ft_bias, out_us, out_them,
+                  out_bias)
+    net.file_id = network_file_id(path)
+    return net
+
+
+def network_file_id(path):
+    """(abspath, mtime_ns, size) of a net file, or None if it cannot be
+    stat'ed.  Used to decide whether an already-loaded net is still current
+    (a retrained net may overwrite the same path)."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return (os.path.abspath(path), st.st_mtime_ns, st.st_size)
 
 
 # The active network (None = hand-crafted evaluation).  Positions capture it
@@ -487,11 +502,29 @@ class Position:
         """(Re)build the NNUE accumulators from scratch for the current
         board using `net` (default: the module's active NETWORK).  With no
         network the accumulators are None and evaluate() uses the HCE.
-        Note: accumulators saved in older undo entries are not rewritten,
-        so call this on a position whose history will not be unmade (as the
-        UCI layer does after an option change), or rebuild via set_fen."""
+        If the position has move history, the history is unmade and
+        replayed so the accumulators stored in the undo entries match the
+        new network too (otherwise unmaking past the switch would restore
+        accumulators of the wrong net / size)."""
         if net is None:
             net = NETWORK
+        if self.undo:
+            moves = [u[0] for u in self.undo]
+            while self.undo:
+                if self.undo[-1][0] == 0:
+                    self.unmake_null()
+                else:
+                    self.unmake()
+            self._set_nnue(net)
+            for m in moves:
+                if m == 0:
+                    self.make_null()
+                else:
+                    self.make(m)
+            return
+        self._set_nnue(net)
+
+    def _set_nnue(self, net):
         if net is None:
             self.nn_net = self.nn_w = self.nn_b = self.nn_out = None
             self.nn_range = None
@@ -823,11 +856,11 @@ class Position:
             self.mg += MG_TABLE[rook][r_to] - MG_TABLE[rook][r_frm]
             self.eg += EG_TABLE[rook][r_to] - EG_TABLE[rook][r_frm]
 
-        # NNUE accumulators: one fused comprehension per perspective,
-        # producing new lists (the old ones live on in the undo entry).
+        # NNUE accumulators: copy each perspective's list and update the
+        # copy in place (the old lists live on in the undo entry).  The
+        # slice copy + index loop is ~40% faster under PyPy than building
+        # the list with a comprehension, and far faster than zip().
         if acc_w is not None:
-            # Index-based comprehensions: several times faster than zip()
-            # under PyPy (no tuple per element) and faster on CPython too.
             R = self.nn_range
             rw = self.nn_w
             rb = self.nn_b
@@ -840,12 +873,18 @@ class Position:
                 y = kw[to]
                 u = qw[r_frm]
                 v = qw[r_to]
-                self.acc_w = [acc_w[i] - x[i] + y[i] - u[i] + v[i] for i in R]
+                n = acc_w[:]
+                for i in R:
+                    n[i] = n[i] - x[i] + y[i] - u[i] + v[i]
+                self.acc_w = n
                 x = kb[frm]
                 y = kb[to]
                 u = qb[r_frm]
                 v = qb[r_to]
-                self.acc_b = [acc_b[i] - x[i] + y[i] - u[i] + v[i] for i in R]
+                n = acc_b[:]
+                for i in R:
+                    n[i] = n[i] - x[i] + y[i] - u[i] + v[i]
+                self.acc_b = n
             elif captured or flag == FLAG_EP:
                 if captured:
                     csq = to
@@ -856,18 +895,30 @@ class Position:
                 x = rw[piece][frm]
                 y = rw[new_piece][to]
                 z = rw[cap][csq]
-                self.acc_w = [acc_w[i] - x[i] + y[i] - z[i] for i in R]
+                n = acc_w[:]
+                for i in R:
+                    n[i] = n[i] - x[i] + y[i] - z[i]
+                self.acc_w = n
                 x = rb[piece][frm]
                 y = rb[new_piece][to]
                 z = rb[cap][csq]
-                self.acc_b = [acc_b[i] - x[i] + y[i] - z[i] for i in R]
+                n = acc_b[:]
+                for i in R:
+                    n[i] = n[i] - x[i] + y[i] - z[i]
+                self.acc_b = n
             else:
                 x = rw[piece][frm]
                 y = rw[new_piece][to]
-                self.acc_w = [acc_w[i] - x[i] + y[i] for i in R]
+                n = acc_w[:]
+                for i in R:
+                    n[i] = n[i] - x[i] + y[i]
+                self.acc_w = n
                 x = rb[piece][frm]
                 y = rb[new_piece][to]
-                self.acc_b = [acc_b[i] - x[i] + y[i] for i in R]
+                n = acc_b[:]
+                for i in R:
+                    n[i] = n[i] - x[i] + y[i]
+                self.acc_b = n
 
         if piece & 7 == KING:
             self.king_sq[color] = to
@@ -1584,8 +1635,9 @@ class UCIEngine:
             elif path is None:
                 note = "HCE (EvalFile '%s' not found)" % self.eval_file
             elif NETWORK is not None and \
-                    os.path.abspath(NETWORK.path) == os.path.abspath(path):
-                net = NETWORK
+                    getattr(NETWORK, "file_id", None) is not None and \
+                    NETWORK.file_id == network_file_id(path):
+                net = NETWORK   # same file, unchanged on disk
             else:
                 try:
                     net = load_network(path)
@@ -1593,6 +1645,13 @@ class UCIEngine:
                     note = "HCE (EvalFile '%s' unusable: %s)" % (path, exc)
         if net is not None:
             note = "NNUE %s (H=%d)" % (net.path, net.hidden)
+        # The interpreter matters a lot for NNUE speed (CPython pays far
+        # more per accumulator element than PyPy), so report it.
+        note += " on %s" % platform.python_implementation()
+        if net is not NETWORK:
+            # Scores in the TT (and the history tables) belong to the old
+            # evaluator; reusing them would replay its results.
+            self.searcher.new_game()
         set_network(net)
         self.pos.refresh_nnue()
         return note
@@ -1643,13 +1702,21 @@ class UCIEngine:
         self.print_eval_note()
         print("uciok", flush=True)
 
-    def cmd_setoption(self, tokens):
+    SETOPTION_RE = re.compile(
+        r"\s*setoption\s+name\s+(.*?)(?:\s+value(?:\s(.*))?)?\s*$",
+        re.DOTALL)
+
+    def cmd_setoption(self, line):
         # setoption name <id> [value <x>]
+        # Parsed from the raw line (not whitespace-split tokens) so string
+        # values such as EvalFile paths keep runs of spaces / tabs intact.
+        m = self.SETOPTION_RE.match(line)
+        if not m:
+            return
         try:
-            name_idx = tokens.index("name") + 1
-            value_idx = tokens.index("value") if "value" in tokens else len(tokens)
-            name = " ".join(tokens[name_idx:value_idx]).lower()
-            value = " ".join(tokens[value_idx + 1:]) if "value" in tokens else ""
+            name = " ".join(m.group(1).split()).lower()
+            raw_value = m.group(2) or ""
+            value = raw_value.strip()
             if name == "thinktime":
                 self.think_time = max(0, int(value))
             elif name == "moveoverhead":
@@ -1660,7 +1727,12 @@ class UCIEngine:
                     mb * 1024 * 1024 // Searcher.TT_ENTRY_BYTES
                 self.searcher.tt.clear()
             elif name == "evalfile":
-                self.eval_file = "" if value == "<empty>" else value
+                if value == "<empty>" or not value:
+                    self.eval_file = ""
+                elif resolve_evalfile(raw_value) is not None:
+                    self.eval_file = raw_value   # exact path, spaces kept
+                else:
+                    self.eval_file = value
                 self.eval_note = self.apply_eval_options()
                 self.eval_note_pending = True
             elif name == "usennue":
@@ -1744,6 +1816,7 @@ class UCIEngine:
                 line = input()
             except EOFError:
                 break
+            raw_line = line.rstrip("\r\n")
             line = line.strip()
             if not line:
                 continue
@@ -1758,7 +1831,7 @@ class UCIEngine:
                         self.print_eval_note()
                     print("readyok", flush=True)
                 elif cmd == "setoption":
-                    self.cmd_setoption(args)
+                    self.cmd_setoption(raw_line)
                 elif cmd == "ucinewgame":
                     self.wait_for_search()
                     self.searcher.new_game()

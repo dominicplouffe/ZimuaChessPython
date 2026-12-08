@@ -67,7 +67,13 @@ at the `ziuma.sh` wrapper, which runs the engine under PyPy when `pypy3`
 is on the `PATH` and falls back to `python3` otherwise (paths resolve
 relative to the script, so it works on any machine). PyPy searches ~3×
 faster, worth about two extra plies and a measured **+269 Elo** over the
-same code on CPython.
+same code on CPython. The gap is larger with the NNUE eval, whose cost
+grows with the net's hidden size H. In node-limited benchmarks under
+CPython the H=32 net runs at 75-90% of the hand-crafted eval's speed, but an
+H=256 net runs ~7× slower than the HCE; under PyPy an H=256 net still
+reaches ~75k nps. The `info string eval:` line names the
+interpreter; keep shipped nets small, or use PyPy, or set `UseNNUE false`
+on CPython if a large net proves too slow.
 
 ### Setting the thinking time
 

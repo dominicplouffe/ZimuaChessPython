@@ -41,7 +41,7 @@ Output goes to `data/gen1/*.txt`, one file per worker. `data/` is gitignored.
 | `--scale K` | 400 | K in `sigmoid(cp/K)` |
 | `--power` | 2.0 | Loss exponent: 2 is MSE, 2.5 is the usual NNUE variant |
 | `--val-frac` | 0.02 | Validation fraction. The split uses `crc32(fen)`, so it stays the same across runs. |
-| `--dedup` | off | Merge identical FENs, averaging their score and result |
+| `--dedup` | off | Merge identical positions (FEN minus move counters), averaging their score and result |
 | `--max-positions` | all | Limit on positions read |
 | `--threads` | 1 | Passed to `torch.set_num_threads` |
 | `--seed` | 1 | RNG seed |
@@ -61,8 +61,11 @@ white-perspective feature indices: int16, fixed width 32, padded with 768.
 The black perspective is derived from these on the fly. The parsed data is
 cached in an `.npz` file whose name is a hash of the data files' paths, sizes
 and mtimes, plus `--dedup`, `--max-positions` and `--val-frac`. While datagen
-is still appending to the files, every run therefore parses them again. The
-parser skips malformed or partial lines.
+is still appending to the files, every run therefore parses them again; the
+new cache replaces older caches of the same file set, so they do not pile up.
+The parser skips malformed or partial lines. The train/val split and
+`--dedup` key on the position (board, side to move, castling, en passant),
+ignoring the halfmove/fullmove counters.
 
 **Reported metrics:** the trainer prints the validation loss after every
 epoch. It also prints these statistics, which compare predicted cp with the
