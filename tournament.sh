@@ -17,6 +17,11 @@ if [ -z "$NAME" ]; then
     exit 1
 fi
 shift
+if [ ! -x .venv/bin/python ]; then
+    echo "no virtualenv found; set it up first:" >&2
+    echo "  python -m venv .venv && .venv/bin/pip install -r requirements.txt" >&2
+    exit 1
+fi
 mkdir -p "tournaments/$NAME"
 LOG="tournaments/$NAME/tournament.log"
 # The log is appended across runs; remember where this run starts so we
