@@ -29,8 +29,24 @@ prioritized improvement backlog.
 
 **Evaluation**
 
-- Tapered midgame/endgame PeSTO piece-square tables,
-  updated incrementally in make/unmake
+- NNUE: a small quantized network (768 inputs per perspective → shared
+  feature transformer of width H → CReLU → 1 output, side-to-move
+  relative), loaded from `nnue/zimua.nnue` with the standard library only
+  (`struct`/`array`, "ZNN1" format). Two accumulators per position are
+  updated incrementally in make/unmake; trained with `nnue/train.py` on
+  self-play data from `nnue/datagen.py`
+- Fallback hand-crafted eval (used when no net is found or `UseNNUE` is
+  off): tapered midgame/endgame PeSTO piece-square tables plus passed-pawn
+  bonuses, updated incrementally in make/unmake
+- UCI options `EvalFile` (default `zimua.nnue`) and `UseNNUE` (default
+  true). A relative `EvalFile` is looked up (1) next to the running script,
+  (2) in its `nnue/` folder, (3) in the working directory. The engine
+  reports the eval in use with `info string eval: ...` on `uci` and on the
+  `isready` after changing either option; the debug `eval` command prints
+  both the NNUE and the HCE score
+- `snapshot.py X` copies the current net to `versions/zimua-X.nnue` and
+  points the frozen engine's `DEFAULT_EVALFILE` at it, so snapshots stay
+  self-contained
 
 **Protocol**
 
@@ -92,7 +108,7 @@ thinks, then `bestmove ...`.
 
 - `d` — print the board and FEN
 - `perft <n>` — count legal move paths to depth *n* (split by root move)
-- `eval` — static evaluation of the current position
+- `eval` — static evaluation of the current position (NNUE and HCE scores when a net is loaded)
 
 ## Versions and match testing
 

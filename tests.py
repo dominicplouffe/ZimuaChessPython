@@ -4,15 +4,26 @@
 Run:  python tests.py            (full suite, ~1-3 minutes)
       python tests.py --quick    (skips the deepest perft counts)
 
+The rules/search tests run twice: once with the hand-crafted eval (HCE)
+and once with an NNUE network active -- the shipped nnue/zimua.nnue when
+present, otherwise a deterministic random test net written to a temp file
+(so the NNUE code paths are always exercised).  NNUE-specific tests always
+use the random test net.
+
 Perft compares the number of legal move paths from standard test positions
 against published reference counts; a single wrong number means a move
 generation / make / unmake bug.
 """
 
+import os
+import random
+import struct
 import subprocess
 import sys
+import tempfile
 import time
 
+import main as engine
 from main import (Position, Searcher, perft, move_to_uci, START_FEN,
                   PASSED_MG, PASSED_EG)
 
@@ -58,17 +69,19 @@ def check(label, ok, detail=""):
         failures.append(label)
 
 
-def test_perft():
+def test_perft(max_nodes=None):
     print("perft:")
     for name, fen, expected in PERFT_SUITE:
         pos = Position(fen)
         for depth, want in sorted(expected.items()):
+            if max_nodes is not None and want > max_nodes:
+                continue
             t0 = time.time()
             got = perft(pos, depth)
             dt = time.time() - t0
             check("%s d%d" % (name, depth), got == want,
                   "= %d (want %d) %.2fs" % (got, want, dt))
-    if not QUICK:
+    if not QUICK and max_nodes is None:
         for name, fen, depth, want in DEEP_PERFT:
             pos = Position(fen)
             t0 = time.time()
@@ -130,7 +143,9 @@ def test_incremental_state():
     check("make/unmake restores position exactly", board_before == board_after)
 
 
-def test_search_tactics():
+def test_search_tactics(eval_specific=True):
+    """eval_specific=False skips checks that need a sensible evaluation
+    (used with the random test network)."""
     print("search:")
     s = Searcher()
 
@@ -149,22 +164,39 @@ def test_search_tactics():
           "score %d, move %s" % (score, move_to_uci(move)))
 
     # Must not miss a hanging queen: exd5 wins it for free.
-    pos = Position("rnb1kbnr/ppp1pppp/8/3q4/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 1")
-    s.new_game()
-    move, _ = s.search(pos, max_depth=4, info=False)
-    check("takes the free queen", move_to_uci(move) == "e4d5",
-          "got %s" % move_to_uci(move))
+    if eval_specific:
+        pos = Position("rnb1kbnr/ppp1pppp/8/3q4/4P3/8/PPPP1PPP/RNBQKBNR "
+                       "w KQkq - 0 1")
+        s.new_game()
+        move, _ = s.search(pos, max_depth=4, info=False)
+        check("takes the free queen", move_to_uci(move) == "e4d5",
+              "got %s" % move_to_uci(move))
 
     # Endgame technique: the passed pawn should be pushed or escorted.
     # (v1.7's LMR+futility combination prefers the equally-winning Kf3
     # escort at depth 8, with b7/promotion in the PV — accept both, but
     # the score must show the win.)
-    pos = Position("8/8/1P6/8/7k/8/6K1/8 w - - 0 1")
-    s.new_game()
-    move, score = s.search(pos, max_depth=8, info=False)
-    check("pushes or escorts the passed pawn",
-          move_to_uci(move) in ("b6b7", "g2f3") and score > 900,
-          "got %s score %d" % (move_to_uci(move), score))
+    if eval_specific:
+        pos = Position("8/8/1P6/8/7k/8/6K1/8 w - - 0 1")
+        s.new_game()
+        move, score = s.search(pos, max_depth=8, info=False)
+        # 900 cp is calibrated for the HCE; a net need only see a clear win.
+        want = 900 if engine.NETWORK is None else 300
+        check("pushes or escorts the passed pawn",
+              move_to_uci(move) in ("b6b7", "g2f3") and score > want,
+              "got %s score %d" % (move_to_uci(move), score))
+
+    # A search aborted by its node limit mid-iteration must hand the
+    # position back unchanged (datagen records pos.to_fen() after search).
+    for fen in ("r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R "
+                "w KQkq - 0 1", START_FEN_FOR_TESTS):
+        pos = Position(fen)
+        s.new_game()
+        s.search(pos, node_limit=3000, info=False)
+        check("node-limited search restores the position",
+              pos.to_fen() == Position(fen).to_fen() and not pos.undo
+              and pos.hash == pos.compute_hash(),
+              pos.to_fen())
 
     # Stalemate position: no legal moves, not in check.
     pos = Position("7k/5Q2/6K1/8/8/8/8/8 b - - 0 1")
@@ -200,6 +232,13 @@ def test_eval_terms():
     want = (PASSED_MG[4] - PASSED_MG[1], PASSED_EG[4] - PASSED_EG[1])
     check("mutually passed pawns, rank-scaled", pos.pawn_structure() == want,
           "got %s want %s" % (pos.pawn_structure(), want))
+
+    # evaluate() inlines the HCE for speed; it must equal evaluate_hce().
+    if engine.NETWORK is None:
+        diff = [f for f in NN_FENS
+                if Position(f).evaluate() != Position(f).evaluate_hce()]
+        check("inlined HCE == evaluate_hce()", not diff,
+              diff[0] if diff else "")
 
     # Evaluation symmetry: mirroring the board (colors + ranks flipped,
     # side to move swapped) must give the identical mover-relative score.
@@ -388,16 +427,377 @@ def test_uci():
         if proc.poll() is None:
             proc.kill()
 
+# ---------------------------------------------------------------------------
+# NNUE
+# ---------------------------------------------------------------------------
 
-def main():
-    t0 = time.time()
-    test_perft()
+TEST_NET_H = 16
+
+
+def write_test_net(path, hidden=TEST_NET_H, seed=2026):
+    """Deterministic ZNN1 test network (format per main.py / train.py).
+
+    Neurons 0-3 count the perspective's own material (out weights +127 for
+    'us', -127 for 'them': roughly 75 cp per pawn), the rest are small
+    random noise -- so searches behave like a weak real eval instead of
+    exploding on pure noise, while every weight path is still exercised."""
+    rng = random.Random(seed)
+    val = (6, 18, 18, 30, 54, 0)
+    ft = []
+    for f in range(768):
+        rel, pt = divmod(f // 64, 6)
+        for j in range(hidden):
+            ft.append((val[pt] if rel == 0 else 0) if j < 4
+                      else rng.randint(-8, 8))
+    ftb = [0 if j < 4 else rng.randint(0, 128) for j in range(hidden)]
+    out_us = [127 if j < 4 else rng.randint(-4, 4) for j in range(hidden)]
+    out_them = [-127 if j < 4 else rng.randint(-4, 4)
+                for j in range(hidden)]
+    with open(path, "wb") as f:
+        f.write(b"ZNN1" + struct.pack("<i", hidden))
+        f.write(struct.pack("<%dh" % len(ft), *ft))
+        f.write(struct.pack("<%dh" % hidden, *ftb))
+        f.write(struct.pack("<%dh" % (2 * hidden), *(out_us + out_them)))
+        f.write(struct.pack("<i", rng.randint(-300, 300)))
+
+
+def mirror_fen(fen):
+    """Swap colors and flip the board vertically (python-chess mirror())."""
+    parts = fen.split()
+    board = "/".join(reversed(parts[0].split("/"))).swapcase()
+    side = "b" if parts[1] == "w" else "w"
+    castle = parts[2]
+    if castle != "-":
+        castle = "".join(sorted(castle.swapcase(),
+                                key=lambda c: "KQkq".index(c)))
+    ep = parts[3]
+    if ep != "-":
+        ep = ep[0] + ("6" if ep[1] == "3" else "3")
+    return " ".join([board, side, castle, ep] + parts[4:])
+
+
+def reference_nn_eval(net, fen):
+    """Straight-from-the-contract NN eval, independent of the incremental
+    code and of main.py's row tables."""
+    hidden = net.hidden
+    acc = {0: list(net.ft_bias), 1: list(net.ft_bias)}
+    rows = fen.split()[0].split("/")
+    for r, row in enumerate(rows):
+        rank = 7 - r
+        f = 0
+        for ch in row:
+            if ch.isdigit():
+                f += int(ch)
+                continue
+            pt = "pnbrqk".index(ch.lower())
+            white = ch.isupper()
+            sq = rank * 8 + f
+            fw = ((0 if white else 1) * 6 + pt) * 64 + sq
+            fb = ((1 if white else 0) * 6 + pt) * 64 + (sq ^ 56)
+            for j in range(hidden):
+                acc[0][j] += net.ft_rows[fw][j]
+                acc[1][j] += net.ft_rows[fb][j]
+            f += 1
+    us, them = (acc[0], acc[1]) if fen.split()[1] == "w" else \
+        (acc[1], acc[0])
+    s = net.out_bias
+    for j in range(hidden):
+        s += min(max(us[j], 0), 255) * net.out_us[j]
+        s += min(max(them[j], 0), 255) * net.out_them[j]
+    v = abs(s) * 400 // (255 * 64)
+    v = v if s >= 0 else -v
+    return max(-20000, min(20000, v))
+
+
+NN_FENS = [
+    START_FEN,
+    "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
+    "rnbq1k1r/pp1Pbppp/2p5/8/2B5/8/PPP1NnPP/RNBQK2R w KQ - 1 8",
+    # capture-promotions for both colors
+    "n1n5/PPPk4/8/8/8/8/4Kppp/5N1N b - - 0 1",
+    "n1n5/PPPk4/8/8/8/8/4Kppp/5N1N w - - 0 1",
+    # en passant available for both sides' structures
+    "rnbqkbnr/ppp1p1pp/8/3pPp2/8/8/PPPP1PPP/RNBQKBNR w KQkq f6 0 3",
+    "rnbqkbnr/pppp1ppp/8/8/3PpP2/8/PPP1P1PP/RNBQKBNR b KQkq d3 0 3",
+    "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1",
+]
+
+
+def test_nnue_loader(path):
+    print("nnue loader:")
+    net = engine.load_network(path)
+    check("loads test net", net.hidden == TEST_NET_H and
+          len(net.ft_rows) == 768 and len(net.out_us) == TEST_NET_H)
+    with open(path, "rb") as f:
+        data = f.read()
+    bad_dir = tempfile.mkdtemp(prefix="zimua-nn-")
+    for label, blob in (("bad magic", b"ZNN0" + data[4:]),
+                        ("truncated", data[:-1]),
+                        ("trailing byte", data + b"\0"),
+                        ("wrong H", data[:4] + struct.pack("<i", 17)
+                         + data[8:])):
+        bp = os.path.join(bad_dir, "bad.nnue")
+        with open(bp, "wb") as f:
+            f.write(blob)
+        try:
+            engine.load_network(bp)
+            ok = False
+        except ValueError:
+            ok = True
+        check("rejects %s" % label, ok)
+    os.remove(os.path.join(bad_dir, "bad.nnue"))
+    os.rmdir(bad_dir)
+
+
+def test_nnue_incremental(net):
+    """Accumulators after every make / unmake / null move must equal a
+    from-scratch rebuild; evaluation must match the contract reference."""
+    print("nnue incremental accumulators:")
+    engine.set_network(net)
+    bad = []
+
+    def fresh_accs(pos):
+        f = Position(pos.to_fen())
+        return f.acc_w, f.acc_b
+
+    def walk(pos, depth):
+        accs = (pos.acc_w, pos.acc_b)
+        if accs != fresh_accs(pos):
+            bad.append("make " + pos.to_fen())
+            return
+        if depth == 0:
+            return
+        for m in pos.gen_moves():
+            pos.make(m)
+            if not pos.attacked(pos.king_sq[pos.side ^ 1], pos.side):
+                walk(pos, depth - 1)
+            pos.unmake()
+            if (pos.acc_w, pos.acc_b) != accs:
+                bad.append("unmake " + pos.to_fen())
+                return
+        if not pos.in_check():
+            pos.make_null()
+            if (pos.acc_w, pos.acc_b) != fresh_accs(pos):
+                bad.append("null " + pos.to_fen())
+            pos.unmake_null()
+            if (pos.acc_w, pos.acc_b) != accs:
+                bad.append("unmake_null " + pos.to_fen())
+
+    for fen in NN_FENS:
+        walk(Position(fen), 2)
+    check("perft-tree walks (castling, ep, promotions, null moves)",
+          not bad, bad[0] if bad else "")
+
+    # Random playouts with interleaved null moves, then unwind everything.
+    rng = random.Random(7)
+    bad = []
+    flags = set()
+    games = 8 if QUICK else 30
+    for g in range(games):
+        pos = Position()
+        history = []
+        for ply in range(200):
+            legal = pos.gen_legal()
+            if not legal:
+                break
+            if not pos.in_check() and rng.random() < 0.1:
+                pos.make_null()
+                history.append(None)
+            else:
+                # Favour special moves so castling / ep / promotions occur.
+                special = [x for x in legal if x >> 14]
+                m = rng.choice(special if special and rng.random() < 0.5
+                               else legal)
+                flags.add(m >> 17)
+                if (m >> 14) & 7 and pos.board[(m >> 7) & 127]:
+                    flags.add("capture-promo")
+                pos.make(m)
+                history.append(m)
+            history.append((pos.acc_w, pos.acc_b))
+            if (pos.acc_w, pos.acc_b) != fresh_accs(pos):
+                bad.append(pos.to_fen())
+                break
+        # unwind back to the start, checking each restored state
+        while history and not bad:
+            history.pop()
+            m = history.pop()
+            if m is None:
+                pos.unmake_null()
+            else:
+                pos.unmake()
+            if (pos.acc_w, pos.acc_b) != fresh_accs(pos):
+                bad.append("unwind " + pos.to_fen())
+    check("%d random playouts with null moves, unwound" % games, not bad,
+          bad[0] if bad else "")
+    check("playouts covered castling, en passant, capture-promotions",
+          engine.FLAG_CASTLE in flags and engine.FLAG_EP in flags
+          and "capture-promo" in flags,
+          str(sorted(map(str, flags))))
+
+    # A real search leaves the accumulators exactly as it found them.
+    pos = Position(NN_FENS[1])
+    before = (pos.acc_w, pos.acc_b)
+    Searcher().search(pos, max_depth=3, info=False)
+    check("search restores accumulators", (pos.acc_w, pos.acc_b) == before
+          and before == fresh_accs(pos))
+
+    # Integer inference matches the contract, computed independently.
+    mism = [f for f in NN_FENS if Position(f).evaluate()
+            != reference_nn_eval(net, f)]
+    check("evaluate() matches contract reference", not mism,
+          mism[0] if mism else "")
+
+
+def test_nnue_symmetry(net):
+    print("nnue symmetry:")
+    engine.set_network(net)
+    fens = list(NN_FENS)
+    rng = random.Random(11)
+    for _ in range(4 if QUICK else 20):
+        pos = Position()
+        for _ in range(rng.randint(10, 60)):
+            legal = pos.gen_legal()
+            if not legal:
+                break
+            pos.make(rng.choice(legal))
+        fens.append(pos.to_fen())
+    asym = [f for f in fens
+            if Position(f).evaluate() != Position(mirror_fen(f)).evaluate()]
+    check("NN eval of mirrored position is identical (stm-relative)",
+          not asym, asym[0] if asym else "")
+    nonzero = [Position(f).evaluate() for f in fens]
+    check("random test net produces varied evals", len(set(nonzero)) > 3)
+
+
+def test_nnue_uci(net_path):
+    print("uci eval options:")
+    proc = subprocess.Popen([sys.executable, "main.py"],
+                            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                            text=True, bufsize=1)
+
+    def send(cmd):
+        proc.stdin.write(cmd + "\n")
+        proc.stdin.flush()
+
+    def read_until(token, timeout=30):
+        lines = []
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            line = proc.stdout.readline()
+            if not line:
+                break
+            lines.append(line.strip())
+            if line.startswith(token):
+                return lines
+        return lines
+
+    try:
+        send("uci")
+        lines = read_until("uciok")
+        check("declares EvalFile option",
+              any("option name EvalFile type string" in l for l in lines))
+        check("declares UseNNUE option",
+              any("option name UseNNUE type check default true" in l
+                  for l in lines))
+        check("reports eval in use on uci",
+              any(l.startswith("info string eval:") for l in lines))
+
+        send("setoption name EvalFile value %s" % net_path)
+        send("position fen %s" % NN_FENS[1])
+        send("isready")
+        lines = read_until("readyok")
+        check("EvalFile loads net",
+              any("info string eval: NNUE" in l and "H=%d" % TEST_NET_H in l
+                  for l in lines), str(lines))
+        send("eval")
+        send("isready")
+        lines = read_until("readyok")
+        want_nn = reference_nn_eval(engine.load_network(net_path),
+                                    NN_FENS[1])
+        check("eval prints NNUE and HCE",
+              any(l == "info string NNUE eval (side to move): %d cp"
+                  % want_nn for l in lines)
+              and any("HCE eval" in l for l in lines), str(lines))
+        send("go depth 3")
+        lines = read_until("bestmove", timeout=30)
+        check("search with NNUE -> bestmove",
+              any(l.startswith("bestmove") and "0000" not in l
+                  for l in lines))
+
+        send("setoption name UseNNUE value false")
+        send("isready")
+        lines = read_until("readyok")
+        check("UseNNUE false -> HCE",
+              any("info string eval: HCE" in l for l in lines))
+        send("eval")
+        send("isready")
+        lines = read_until("readyok")
+        check("eval without net prints HCE only",
+              not any("NNUE eval" in l for l in lines)
+              and any("HCE eval" in l for l in lines))
+
+        send("setoption name UseNNUE value true")
+        send("isready")
+        lines = read_until("readyok")
+        check("UseNNUE true -> NNUE again",
+              any("info string eval: NNUE" in l for l in lines))
+
+        send("setoption name EvalFile value does-not-exist.nnue")
+        send("isready")
+        lines = read_until("readyok")
+        check("missing EvalFile -> HCE fallback",
+              any("HCE" in l and "not found" in l for l in lines))
+        send("position startpos moves e2e4")
+        send("go depth 2")
+        lines = read_until("bestmove", timeout=30)
+        check("search after fallback -> bestmove",
+              any(l.startswith("bestmove") for l in lines))
+        send("quit")
+        proc.wait(timeout=5)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+
+
+def run_rules_and_search(label, eval_specific, perft_cap=None):
+    print("=== %s ===" % label)
+    test_perft(perft_cap)
     test_incremental_state()
-    test_search_tactics()
+    test_search_tactics(eval_specific)
     test_eval_terms()
     test_draw_rules()
     test_against_python_chess()
-    test_uci()
+
+
+def main():
+    t0 = time.time()
+    default_net = engine.NETWORK   # shipped net, if nnue/zimua.nnue exists
+    tmpdir = tempfile.mkdtemp(prefix="zimua-test-")
+    test_net_path = os.path.join(tmpdir, "test.nnue")
+    write_test_net(test_net_path)
+    test_net = engine.load_network(test_net_path)
+    try:
+        engine.set_network(None)
+        run_rules_and_search("hand-crafted eval", True)
+        if default_net is not None:
+            engine.set_network(default_net)
+            run_rules_and_search("NNUE %s" % default_net.path, True,
+                                 200000 if QUICK else None)
+        else:
+            engine.set_network(test_net)
+            run_rules_and_search("NNUE random test net (no shipped net)",
+                                 False, 100000 if QUICK else None)
+        print("=== NNUE ===")
+        test_nnue_loader(test_net_path)
+        test_nnue_incremental(test_net)
+        test_nnue_symmetry(test_net)
+        engine.set_network(default_net)
+        test_uci()
+        test_nnue_uci(test_net_path)
+    finally:
+        engine.set_network(default_net)
+        os.remove(test_net_path)
+        os.rmdir(tmpdir)
     dt = time.time() - t0
     print()
     if failures:
