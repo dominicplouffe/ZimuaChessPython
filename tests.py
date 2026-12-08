@@ -636,6 +636,46 @@ def test_nnue_incremental(net):
           and "capture-promo" in flags,
           str(sorted(map(str, flags))))
 
+    # Switching networks on a position with history rewrites the history,
+    # so unmaking past the switch stays consistent (HCE <-> net, and nets
+    # of different hidden size).
+    other_dir = tempfile.mkdtemp(prefix="zimua-nn2-")
+    other_path = os.path.join(other_dir, "h8.nnue")
+    write_test_net(other_path, hidden=8, seed=7)
+    other = engine.load_network(other_path)
+    os.remove(other_path)
+    os.rmdir(other_dir)
+    rng = random.Random(5)
+    bad = []
+    for _ in range(6):
+        engine.set_network(net)
+        pos = Position()
+        for _ in range(rng.randint(1, 30)):
+            legal = pos.gen_legal()
+            if not legal:
+                break
+            if pos.undo and not pos.in_check() and rng.random() < 0.1:
+                pos.make_null()
+            else:
+                pos.make(rng.choice(legal))
+        fen = pos.to_fen()
+        for nn in (None, other, net, None, other):
+            engine.set_network(nn)
+            pos.refresh_nnue()
+            if pos.to_fen() != fen:
+                bad.append("refresh changed position " + fen)
+        while pos.undo and not bad:
+            if pos.undo[-1][0] == 0:
+                pos.unmake_null()
+            else:
+                pos.unmake()
+            if len(pos.acc_w) != 8 or (pos.acc_w, pos.acc_b) != fresh_accs(pos):
+                bad.append("unwind after switch " + pos.to_fen())
+            pos.evaluate()
+    engine.set_network(net)
+    check("network switch rewrites history accumulators", not bad,
+          bad[0] if bad else "")
+
     # A real search leaves the accumulators exactly as it found them.
     pos = Position(NN_FENS[1])
     before = (pos.acc_w, pos.acc_b)
@@ -743,6 +783,53 @@ def test_nnue_uci(net_path):
         lines = read_until("readyok")
         check("UseNNUE true -> NNUE again",
               any("info string eval: NNUE" in l for l in lines))
+
+        # Switching eval mid-session must clear the TT: a repeated search
+        # must not replay the previous evaluator's scores (TT cutoffs would
+        # cut the node count drastically).
+        send("position fen %s" % NN_FENS[1])
+        send("setoption name UseNNUE value false")
+        send("go depth 4")
+        lines = read_until("bestmove", timeout=60)
+        hce = [l for l in lines if l.startswith("info depth 4 ")]
+        send("setoption name UseNNUE value true")
+        send("go depth 4")
+        read_until("bestmove", timeout=60)
+        send("setoption name UseNNUE value false")
+        send("go depth 4")
+        lines = read_until("bestmove", timeout=60)
+        hce2 = [l for l in lines if l.startswith("info depth 4 ")]
+
+        def strip(ls):
+            return [l.split(" nps ")[0] for l in ls]
+        check("eval switch clears TT (same HCE search twice)",
+              hce and strip(hce) == strip(hce2), "%s vs %s" % (hce, hce2))
+        send("setoption name UseNNUE value true")
+
+        # EvalFile paths keep runs of whitespace; re-setting the same path
+        # reloads a file that was overwritten on disk.
+        sp_dir = tempfile.mkdtemp(prefix="zimua  sp ")
+        sp_path = os.path.join(sp_dir, "my  net.nnue")
+        try:
+            write_test_net(sp_path)
+            send("setoption name EvalFile value %s" % sp_path)
+            send("isready")
+            lines = read_until("readyok")
+            check("EvalFile path with double spaces loads",
+                  any("info string eval: NNUE" in l and sp_path in l
+                      for l in lines), str(lines))
+            time.sleep(0.05)
+            write_test_net(sp_path, hidden=8, seed=3)
+            send("setoption name EvalFile value %s" % sp_path)
+            send("isready")
+            lines = read_until("readyok")
+            check("EvalFile re-set reloads an overwritten net",
+                  any("info string eval: NNUE" in l and "H=8" in l
+                      for l in lines), str(lines))
+        finally:
+            if os.path.exists(sp_path):
+                os.remove(sp_path)
+            os.rmdir(sp_dir)
 
         send("setoption name EvalFile value does-not-exist.nnue")
         send("isready")

@@ -8,6 +8,9 @@ Run under PyPy for speed (no third-party packages needed):
 
     pypy3 nnue/datagen.py --out data/gen1 --workers 4 --nodes 6000 --hours 6
 
+Self-play uses the hand-crafted evaluation unless --eval names a network
+(main.py otherwise auto-loads nnue/zimua.nnue on import).
+
 Each worker appends to <out>/w<N>-s<seed>.txt, one position per line:
 
     <fen>;<score>;<result>
@@ -121,7 +124,17 @@ def play_game(searcher, rng, nodes, depth):
     return records, result
 
 
+def select_eval(spec):
+    """Activate the evaluation self-play should use: 'hce' (hand-crafted)
+    or a path to a .nnue file."""
+    if spec == "hce":
+        engine.set_network(None)
+    else:
+        engine.set_network(engine.load_network(spec))
+
+
 def worker(idx, args, seed):
+    select_eval(args.eval)
     rng = random.Random(seed)
     searcher = engine.Searcher()
     searcher.tt_limit = args.tt_mb * 1024 * 1024 // searcher.TT_ENTRY_BYTES
@@ -164,11 +177,15 @@ def main():
                     help="stop each worker after this many positions")
     ap.add_argument("--tt-mb", type=int, default=64,
                     help="transposition table MB per worker")
+    ap.add_argument("--eval", default="hce",
+                    help="evaluation for self-play: 'hce' (default) or a "
+                         "path to a .nnue network")
     ap.add_argument("--seed", type=int, default=None,
                     help="base seed (default: random)")
     args = ap.parse_args()
     if not args.hours and not args.positions:
         ap.error("give --hours and/or --positions")
+    select_eval(args.eval)  # fail fast on a bad --eval path
     os.makedirs(args.out, exist_ok=True)
     base = args.seed if args.seed is not None else random.randrange(1 << 30)
     procs = []

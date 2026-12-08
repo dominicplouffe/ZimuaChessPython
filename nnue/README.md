@@ -22,6 +22,34 @@ nnue/datagen.py  --self-play-->  data/<gen>/*.txt  --nnue/train.py-->  nnue/zimu
 
 Output goes to `data/gen1/*.txt`, one file per worker. `data/` is gitignored.
 
+```sh
+pypy3 nnue/datagen.py --out data/gen1 --workers 16 --nodes 5000 --hours 6
+```
+
+Self-play uses the hand-crafted eval by default (`--eval hce`). Pass
+`--eval path/to/net.nnue` to self-play with a network instead (for a second
+generation trained on the first net's games). Note that `main.py` auto-loads
+`nnue/zimua.nnue` on import; datagen overrides that with `--eval`.
+
+### 1b. Optional: relabel with Stockfish
+
+`nnue/label_stockfish.py` replaces each position's Zimua score with a
+Stockfish evaluation (same line format, game result kept). Stockfish labels
+are far more accurate and fast to produce, so self-play then only has to
+supply realistic positions and can run at fewer nodes:
+
+```sh
+pypy3 nnue/datagen.py --out data/gen1 --workers 16 --nodes 2000 --hours 6
+.venv/bin/python nnue/label_stockfish.py --input data/gen1 \
+    --out data/gen1-sf.txt --stockfish /usr/games/stockfish --depth 9 --workers 16
+.venv/bin/python nnue/train.py --data data/gen1-sf.txt
+```
+
+About half the positions are dropped (Stockfish's best move is a capture or
+promotion, or it sees a mate), so generate roughly twice what you want to
+keep. Use `train.py --wdl 0` to train on the Stockfish score alone. One
+single-threaded Stockfish 16 labels about 90 positions/s at depth 9.
+
 ## 2. Training
 
 ```
