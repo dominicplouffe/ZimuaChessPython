@@ -19,10 +19,14 @@ fi
 shift
 mkdir -p "tournaments/$NAME"
 LOG="tournaments/$NAME/tournament.log"
+# The log is appended across runs; remember where this run starts so we
+# report this run's URL, not an old one.
+START=$(( $( [ -f "$LOG" ] && wc -l < "$LOG" || echo 0 ) + 1 ))
 nohup .venv/bin/python tournament.py --name "$NAME" "$@" >> "$LOG" 2>&1 &
 PID=$!
 echo "$PID" > "tournaments/$NAME/pid"
 echo "tournament '$NAME' running in background (pid $PID)"
 echo "log:   $LOG"
 sleep 2
-grep -m1 "watch at" "$LOG" || echo "watch at  http://127.0.0.1:8080"
+tail -n +"$START" "$LOG" | grep -m1 "watch at" \
+    || echo "server not up yet (or failed) - check $LOG"
