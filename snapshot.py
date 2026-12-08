@@ -1,16 +1,26 @@
 #!/usr/bin/env python3
 """Freeze the current main.py as an immutable engine version.
 
-Usage:  python snapshot.py 1.1
+Usage:  python snapshot.py 1.1 [--net PATH | --no-net]
 
 Creates versions/zimua-1.1.py — an exact copy of main.py with its VERSION
 constant stamped to "1.1" so it identifies itself correctly over UCI.
+
+NNUE: the network main.py currently loads by default (nnue/zimua.nnue, or
+PATH given with --net) is copied to versions/zimua-1.1.nnue and the copy's
+DEFAULT_EVALFILE constant is rewritten to "zimua-1.1.nnue", which the
+frozen engine resolves next to itself.  The snapshot is therefore
+self-contained: retraining nnue/zimua.nnue later does not change it.  With
+no network available (or --no-net) DEFAULT_EVALFILE becomes "" and the
+snapshot always uses the hand-crafted eval unless EvalFile is set.
+
 Frozen versions are never edited; they exist as fixed baselines for
 match testing (see match.py).
 """
 
 import os
 import re
+import shutil
 import stat
 import sys
 
@@ -29,11 +39,34 @@ exec python3 "$ENGINE"
 """
 
 
+def find_default_net(root, code):
+    """Path of the net main.py would load by default, or None."""
+    m = re.search(r'^DEFAULT_EVALFILE = "([^"]*)"$', code, flags=re.M)
+    if not m or not m.group(1):
+        return None
+    for cand in (os.path.join(root, m.group(1)),
+                 os.path.join(root, "nnue", m.group(1))):
+        if os.path.isfile(cand):
+            return cand
+    return None
+
+
 def main():
-    if len(sys.argv) != 2:
+    args = sys.argv[1:]
+    net_arg, no_net = None, False
+    if "--no-net" in args:
+        no_net = True
+        args.remove("--no-net")
+    if "--net" in args:
+        i = args.index("--net")
+        if i + 1 >= len(args):
+            sys.exit("error: --net needs a path")
+        net_arg = args[i + 1]
+        del args[i:i + 2]
+    if len(args) != 1 or (no_net and net_arg):
         print(__doc__)
         sys.exit(1)
-    version = sys.argv[1]
+    version = args[0]
     if not re.fullmatch(r"[0-9A-Za-z.\-]+", version):
         sys.exit("error: version must be alphanumeric/dots/dashes, "
                  "e.g. 1.1 or 1.2-e1")
@@ -55,7 +88,36 @@ def main():
     if n != 1:
         sys.exit("error: could not find the VERSION constant in main.py")
 
+    # -- network ------------------------------------------------------------
+    net_src = None
+    if not no_net:
+        net_src = net_arg if net_arg else find_default_net(root, code)
+        if net_arg and not os.path.isfile(net_arg):
+            sys.exit("error: --net %s does not exist" % net_arg)
+    net_dst = os.path.join(dst_dir, "zimua-%s.nnue" % version)
+    if net_src is not None:
+        if os.path.exists(net_dst):
+            sys.exit("error: %s already exists; frozen versions are "
+                     "immutable." % os.path.relpath(net_dst, root))
+        sys.path.insert(0, root)
+        import main as engine  # validate with the engine's own loader
+        try:
+            net = engine.load_network(net_src)
+        except (OSError, ValueError) as exc:
+            sys.exit("error: %s is not a valid network: %s" % (net_src, exc))
+        evalfile = os.path.basename(net_dst)
+    else:
+        evalfile = ""
+    stamped, n = re.subn(r'^DEFAULT_EVALFILE = "[^"]*"$',
+                         'DEFAULT_EVALFILE = "%s"' % evalfile, stamped,
+                         count=1, flags=re.M)
+    if n != 1:
+        sys.exit("error: could not find the DEFAULT_EVALFILE constant "
+                 "in main.py")
+
     os.makedirs(dst_dir, exist_ok=True)
+    if net_src is not None:
+        shutil.copyfile(net_src, net_dst)
     with open(dst, "w") as f:
         f.write(stamped)
     os.chmod(dst, os.stat(dst).st_mode | stat.S_IXUSR | stat.S_IXGRP)
@@ -73,6 +135,11 @@ def main():
     print("froze main.py -> %s (id name Zimua %s)"
           % (os.path.relpath(dst, root), version))
     print("GUI wrapper    -> %s" % os.path.relpath(wrapper, root))
+    if net_src is not None:
+        print("network        -> %s (from %s, H=%d)"
+              % (os.path.relpath(net_dst, root), net_src, net.hidden))
+    else:
+        print("network        -> none: snapshot uses the hand-crafted eval")
     print("next: python match.py --e1 main.py --e2 %s"
           % os.path.relpath(dst, root))
 

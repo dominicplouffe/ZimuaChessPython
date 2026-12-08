@@ -4,8 +4,10 @@
 Implements the complete rules of chess (castling, en passant, promotion,
 fifty-move rule, threefold repetition, insufficient material) with an
 alpha-beta searcher (iterative deepening, transposition table, quiescence
-search, null-move pruning, PVS, LMR, killer/history move ordering) and a
-tapered PeSTO evaluation.
+search, null-move pruning, PVS, LMR, killer/history move ordering) and an
+NNUE evaluation (quantized efficiently-updatable network, loaded from
+nnue/zimua.nnue with the standard library), falling back to a tapered
+PeSTO hand-crafted evaluation when no network is available.
 
 Run:  python main.py          (starts the UCI loop)
 
@@ -15,9 +17,15 @@ command or by forcing a fixed number of seconds for every move:
     setoption name ThinkTime value 5
 """
 
+import os
+import platform
+import re
+import sys
+import struct
 import time
 import random
 import threading
+from array import array
 
 # ---------------------------------------------------------------------------
 # Board representation (0x88)
@@ -262,6 +270,175 @@ for _ptype in range(1, 7):
 
 
 # ---------------------------------------------------------------------------
+# NNUE evaluation (efficiently updatable neural network)
+#
+# Network (the "ZNN1" contract shared with nnue/train.py):
+#   768 binary inputs per perspective -> shared feature transformer (H)
+#   -> [CReLU(us) ++ CReLU(them)] (2H) -> 1 output, side-to-move relative.
+#   Feature index, white perspective: (rel_color*6 + pt)*64 + sq64 where
+#   rel_color = 0 for white pieces; black perspective: rel_color = 0 for
+#   black pieces and the square is flipped vertically (sq64 ^ 56).
+#   pt: pawn=0 .. king=5; sq64 = rank*8 + file (a1 = 0).
+#
+# Quantized integer inference:  acc = ft_bias_q + sum(ft_weight_q rows),
+#   s = sum(clamp(acc, 0, QA) * out_w) over us then them + out_bias_q,
+#   eval_cp = s * SCALE / (QA * QB), truncated toward zero.
+#
+# File layout (little-endian): b"ZNN1", int32 H, int16[768*H] ft weights
+# (feature-major), int16[H] ft bias, int16[2H] out weights (us, them),
+# int32 out bias.
+#
+# Each Position keeps two accumulators (acc_w, acc_b: lists of H ints),
+# updated incrementally by make(); every update builds NEW lists so the old
+# ones can sit in the undo tuple and be restored by unmake() for free.
+# ---------------------------------------------------------------------------
+
+NNUE_MAGIC = b"ZNN1"
+NNUE_QA = 255
+NNUE_QB = 64
+NNUE_SCALE = 400
+NNUE_DIV = NNUE_QA * NNUE_QB  # 16320
+NNUE_MAX_EVAL = 20000   # keep wild net outputs far from mate scores
+# Position.evaluate() inlines these as literals (hot path); keep in sync.
+assert (NNUE_QA, NNUE_SCALE, NNUE_DIV, NNUE_MAX_EVAL) == (255, 400, 16320,
+                                                          20000)
+
+# Default network file.  snapshot.py rewrites this line in frozen copies
+# (versions/zimua-X.py -> "zimua-X.nnue"); "" means "no default net".
+DEFAULT_EVALFILE = "zimua.nnue"
+
+ENGINE_DIR = os.path.dirname(os.path.abspath(__file__))
+
+
+def resolve_evalfile(name):
+    """Map an EvalFile option value to an existing path, or None.
+
+    Resolution order for a relative name (first existing file wins):
+      1. next to the running script   (<script dir>/<name>; how frozen
+         snapshots find versions/zimua-X.nnue)
+      2. the script's nnue/ folder     (<script dir>/nnue/<name>; how
+         main.py finds nnue/zimua.nnue)
+      3. the current working directory
+    Absolute paths (and "~" paths) are used as-is."""
+    if not name:
+        return None
+    name = os.path.expanduser(name)
+    if os.path.isabs(name):
+        return name if os.path.isfile(name) else None
+    for cand in (os.path.join(ENGINE_DIR, name),
+                 os.path.join(ENGINE_DIR, "nnue", name),
+                 os.path.abspath(name)):
+        if os.path.isfile(cand):
+            return cand
+    return None
+
+
+class Network:
+    """Quantized ZNN1 network plus per-(piece, 0x88 square) row tables."""
+
+    def __init__(self, path, hidden, ft_rows, ft_bias, out_us, out_them,
+                 out_bias):
+        self.path = path
+        self.hidden = hidden
+        self.ft_rows = ft_rows      # 768 lists of H ints
+        self.ft_bias = ft_bias      # H ints
+        self.out_us = out_us        # H ints
+        self.out_them = out_them    # H ints
+        self.out_bias = out_bias    # int
+        # rows_w[piece][sq] / rows_b[piece][sq]: the feature-transformer row
+        # of that piece on that 0x88 square, white / black perspective.
+        # (Shared references to ft_rows, not copies.)
+        self.rows_w = [[None] * 128 for _ in range(16)]
+        self.rows_b = [[None] * 128 for _ in range(16)]
+        for piece in PIECE_CHARS:
+            color = piece >> 3
+            pt = (piece & 7) - 1
+            for sq in VALID_SQUARES:
+                s64 = SQ64[sq]
+                self.rows_w[piece][sq] = \
+                    ft_rows[(color * 6 + pt) * 64 + s64]
+                self.rows_b[piece][sq] = \
+                    ft_rows[((color ^ 1) * 6 + pt) * 64 + (s64 ^ 56)]
+        # Bundle used by Position.evaluate().
+        self.out = (out_us, out_them, out_bias)
+
+
+def load_network(path):
+    """Read a ZNN1 file with the standard library only.  Raises ValueError
+    on a malformed file and OSError if it cannot be read."""
+    with open(path, "rb") as f:
+        data = f.read()
+    if len(data) < 8 or data[:4] != NNUE_MAGIC:
+        raise ValueError("not a ZNN1 network (bad magic)")
+    hidden = struct.unpack_from("<i", data, 4)[0]
+    if not 1 <= hidden <= 4096:
+        raise ValueError("bad hidden size %d" % hidden)
+    n16 = 768 * hidden + hidden + 2 * hidden
+    expected = 8 + 2 * n16 + 4
+    if len(data) != expected:
+        raise ValueError("bad file length %d (expected %d for H=%d)"
+                         % (len(data), expected, hidden))
+    arr = array("h")
+    if arr.itemsize != 2:
+        raise ValueError("platform has no 16-bit array type")
+    arr.frombytes(data[8:8 + 2 * n16])
+    if sys.byteorder != "little":
+        arr.byteswap()
+    vals = arr.tolist()
+    out_bias = struct.unpack_from("<i", data, 8 + 2 * n16)[0]
+    nft = 768 * hidden
+    ft_rows = [vals[f * hidden:(f + 1) * hidden] for f in range(768)]
+    ft_bias = vals[nft:nft + hidden]
+    out_us = vals[nft + hidden:nft + 2 * hidden]
+    out_them = vals[nft + 2 * hidden:nft + 3 * hidden]
+    net = Network(path, hidden, ft_rows, ft_bias, out_us, out_them,
+                  out_bias)
+    net.file_id = network_file_id(path)
+    return net
+
+
+def network_file_id(path):
+    """(abspath, mtime_ns, size) of a net file, or None if it cannot be
+    stat'ed.  Used to decide whether an already-loaded net is still current
+    (a retrained net may overwrite the same path)."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return (os.path.abspath(path), st.st_mtime_ns, st.st_size)
+
+
+# The active network (None = hand-crafted evaluation).  Positions capture it
+# when built (set_fen / refresh_nnue), so change it with set_network() and
+# then refresh any live Position.
+NETWORK = None
+
+
+def set_network(net):
+    global NETWORK
+    NETWORK = net
+
+
+def load_default_network():
+    """Load DEFAULT_EVALFILE if present; silently fall back to HCE."""
+    path = resolve_evalfile(DEFAULT_EVALFILE)
+    if path is None:
+        set_network(None)
+        return None
+    try:
+        net = load_network(path)
+    except (OSError, ValueError):
+        net = None
+    set_network(net)
+    return net
+
+
+# Importing the module activates the default net when it exists, so tools
+# that `import main` (tests, datagen) get the same eval as the UCI engine.
+load_default_network()
+
+
+# ---------------------------------------------------------------------------
 # Position
 # ---------------------------------------------------------------------------
 
@@ -319,6 +496,59 @@ class Position:
         self.undo = []
         self.hash_history = []
         self.hash = self.compute_hash()
+        self.refresh_nnue()
+
+    def refresh_nnue(self, net=None):
+        """(Re)build the NNUE accumulators from scratch for the current
+        board using `net` (default: the module's active NETWORK).  With no
+        network the accumulators are None and evaluate() uses the HCE.
+        If the position has move history, the history is unmade and
+        replayed so the accumulators stored in the undo entries match the
+        new network too (otherwise unmaking past the switch would restore
+        accumulators of the wrong net / size)."""
+        if net is None:
+            net = NETWORK
+        if self.undo:
+            moves = [u[0] for u in self.undo]
+            while self.undo:
+                if self.undo[-1][0] == 0:
+                    self.unmake_null()
+                else:
+                    self.unmake()
+            self._set_nnue(net)
+            for m in moves:
+                if m == 0:
+                    self.make_null()
+                else:
+                    self.make(m)
+            return
+        self._set_nnue(net)
+
+    def _set_nnue(self, net):
+        if net is None:
+            self.nn_net = self.nn_w = self.nn_b = self.nn_out = None
+            self.nn_range = None
+            self.acc_w = self.acc_b = None
+            return
+        self.nn_net = net
+        self.nn_w = net.rows_w
+        self.nn_b = net.rows_b
+        self.nn_out = net.out
+        self.nn_range = range(net.hidden)
+        self.acc_w, self.acc_b = self.nnue_accumulators()
+
+    def nnue_accumulators(self):
+        """From-scratch (acc_w, acc_b) for the current board."""
+        rows_w, rows_b = self.nn_w, self.nn_b
+        acc_w = list(self.nn_net.ft_bias)
+        acc_b = list(acc_w)
+        board = self.board
+        for sq in VALID_SQUARES:
+            p = board[sq]
+            if p:
+                acc_w = [a + r for a, r in zip(acc_w, rows_w[p][sq])]
+                acc_b = [a + r for a, r in zip(acc_b, rows_b[p][sq])]
+        return acc_w, acc_b
 
     def compute_hash(self):
         h = 0
@@ -548,9 +778,11 @@ class Position:
         captured = board[to]
         h = self.hash
 
+        acc_w = self.acc_w
+        acc_b = self.acc_b
         self.undo.append((move, captured, self.castling, self.ep,
                           self.halfmove, h, self.mg, self.eg, self.phase,
-                          self.wpawns, self.bpawns))
+                          self.wpawns, self.bpawns, acc_w, acc_b))
         self.hash_history.append(h)
 
         h ^= Z_SIDE
@@ -624,6 +856,70 @@ class Position:
             self.mg += MG_TABLE[rook][r_to] - MG_TABLE[rook][r_frm]
             self.eg += EG_TABLE[rook][r_to] - EG_TABLE[rook][r_frm]
 
+        # NNUE accumulators: copy each perspective's list and update the
+        # copy in place (the old lists live on in the undo entry).  The
+        # slice copy + index loop is ~40% faster under PyPy than building
+        # the list with a comprehension, and far faster than zip().
+        if acc_w is not None:
+            R = self.nn_range
+            rw = self.nn_w
+            rb = self.nn_b
+            if flag == FLAG_CASTLE:
+                kw = rw[piece]
+                kb = rb[piece]
+                qw = rw[rook]
+                qb = rb[rook]
+                x = kw[frm]
+                y = kw[to]
+                u = qw[r_frm]
+                v = qw[r_to]
+                n = acc_w[:]
+                for i in R:
+                    n[i] = n[i] - x[i] + y[i] - u[i] + v[i]
+                self.acc_w = n
+                x = kb[frm]
+                y = kb[to]
+                u = qb[r_frm]
+                v = qb[r_to]
+                n = acc_b[:]
+                for i in R:
+                    n[i] = n[i] - x[i] + y[i] - u[i] + v[i]
+                self.acc_b = n
+            elif captured or flag == FLAG_EP:
+                if captured:
+                    csq = to
+                    cap = captured
+                else:
+                    csq = cap_sq
+                    cap = cap_piece
+                x = rw[piece][frm]
+                y = rw[new_piece][to]
+                z = rw[cap][csq]
+                n = acc_w[:]
+                for i in R:
+                    n[i] = n[i] - x[i] + y[i] - z[i]
+                self.acc_w = n
+                x = rb[piece][frm]
+                y = rb[new_piece][to]
+                z = rb[cap][csq]
+                n = acc_b[:]
+                for i in R:
+                    n[i] = n[i] - x[i] + y[i] - z[i]
+                self.acc_b = n
+            else:
+                x = rw[piece][frm]
+                y = rw[new_piece][to]
+                n = acc_w[:]
+                for i in R:
+                    n[i] = n[i] - x[i] + y[i]
+                self.acc_w = n
+                x = rb[piece][frm]
+                y = rb[new_piece][to]
+                n = acc_b[:]
+                for i in R:
+                    n[i] = n[i] - x[i] + y[i]
+                self.acc_b = n
+
         if piece & 7 == KING:
             self.king_sq[color] = to
 
@@ -641,7 +937,8 @@ class Position:
 
     def unmake(self):
         (move, captured, castling, ep, halfmove,
-         h, mg, eg, phase, wpawns, bpawns) = self.undo.pop()
+         h, mg, eg, phase, wpawns, bpawns,
+         self.acc_w, self.acc_b) = self.undo.pop()
         self.hash_history.pop()
         self.hash = h
         self.castling = castling
@@ -692,7 +989,8 @@ class Position:
     def make_null(self):
         self.undo.append((0, 0, self.castling, self.ep,
                           self.halfmove, self.hash, self.mg, self.eg,
-                          self.phase, self.wpawns, self.bpawns))
+                          self.phase, self.wpawns, self.bpawns,
+                          self.acc_w, self.acc_b))
         self.hash_history.append(self.hash)
         h = self.hash ^ Z_SIDE
         if self.ep >= 0:
@@ -705,7 +1003,7 @@ class Position:
     def unmake_null(self):
         (_, _, self.castling, self.ep, self.halfmove,
          self.hash, self.mg, self.eg, self.phase,
-         self.wpawns, self.bpawns) = self.undo.pop()
+         self.wpawns, self.bpawns, self.acc_w, self.acc_b) = self.undo.pop()
         self.hash_history.pop()
         self.side ^= 1
 
@@ -773,7 +1071,50 @@ class Position:
         return mg, eg
 
     def evaluate(self):
-        """Static evaluation from the side to move's perspective.
+        """Static evaluation (centipawns) from the side to move's
+        perspective: the NNUE network when one is active for this position,
+        otherwise the hand-crafted evaluation (evaluate_hce)."""
+        out = self.nn_out
+        if out is None:
+            # Hand-crafted eval, inlined (hot path; identical to
+            # evaluate_hce(), which tests.py checks).
+            pmg, peg = self.pawn_structure()
+            mg = self.mg + pmg
+            eg = self.eg + peg
+            phase = self.phase if self.phase < TOTAL_PHASE else TOTAL_PHASE
+            blended = mg * phase + eg * (TOTAL_PHASE - phase)
+            score = blended // TOTAL_PHASE if blended >= 0 \
+                else -(-blended // TOTAL_PHASE)
+            return (score if self.side == WHITE else -score) + 10  # tempo
+        # Literals: QA=255, SCALE=400, QA*QB=16320, clamp 20000.
+        if self.side == WHITE:
+            us = self.acc_w
+            them = self.acc_b
+        else:
+            us = self.acc_b
+            them = self.acc_w
+        w_us, w_them, s = out
+        for i in self.nn_range:
+            a = us[i]
+            if a > 0:
+                s += (a if a < 255 else 255) * w_us[i]
+            a = them[i]
+            if a > 0:
+                s += (a if a < 255 else 255) * w_them[i]
+        # Truncate toward zero so mirrored positions evaluate symmetrically.
+        if s >= 0:
+            v = s * 400 // 16320
+            return v if v < 20000 else 20000
+        v = -((-s * 400) // 16320)
+        return v if v > -20000 else -20000
+
+    def evaluate_nn(self):
+        """NNUE eval (side to move) or None when no network is active."""
+        return None if self.nn_out is None else self.evaluate()
+
+    def evaluate_hce(self):
+        """Hand-crafted evaluation (PeSTO + passed pawns + tempo) from the
+        side to move's perspective.
 
         Note: a pawn-shield king-safety term shipped in v1.2 (+30 vs v1.1)
         but was found to be worth about -104 Elo in the post-aspiration
@@ -1177,6 +1518,10 @@ class Searcher:
         best_move = legal[0]
         best_score = -INF
         board = pos.board
+        # An aborted iteration (TimeUp) unwinds the stack via the exception,
+        # skipping the unmake() calls; remember the depth so the position
+        # can be restored to the root afterwards.
+        root_undo = len(pos.undo)
 
         for depth in range(1, max_depth + 1):
             # Order root moves: previous best first, then captures.
@@ -1209,6 +1554,14 @@ class Searcher:
                         break
             except TimeUp:
                 # Discard the partial iteration; keep the last full result.
+                # Take back the moves (and null moves) the aborted search
+                # left on the board so the caller gets its position back.
+                undo = pos.undo
+                while len(undo) > root_undo:
+                    if undo[-1][0] == 0:
+                        pos.unmake_null()
+                    else:
+                        pos.unmake()
                 break
 
             best_move = iter_best
@@ -1260,6 +1613,48 @@ class UCIEngine:
         self.search_thread = None
         self.think_time = 0        # ThinkTime option (seconds); 0 = disabled
         self.move_overhead = 0.05  # seconds reserved for I/O latency
+        self.eval_file = DEFAULT_EVALFILE  # EvalFile option
+        self.use_nnue = True               # UseNNUE option
+        self.eval_note_pending = False     # report eval choice at isready
+        self.eval_note = self.apply_eval_options()
+
+    # -- evaluation selection ------------------------------------------------
+
+    def apply_eval_options(self):
+        """Activate the network chosen by EvalFile/UseNNUE (or the HCE),
+        rebuild the current position's accumulators, and return a one-line
+        description of the evaluation in use."""
+        self.wait_for_search()
+        net, note = None, None
+        if not self.use_nnue:
+            note = "HCE (UseNNUE is false)"
+        else:
+            path = resolve_evalfile(self.eval_file)
+            if not self.eval_file:
+                note = "HCE (EvalFile is empty)"
+            elif path is None:
+                note = "HCE (EvalFile '%s' not found)" % self.eval_file
+            elif NETWORK is not None and \
+                    getattr(NETWORK, "file_id", None) is not None and \
+                    NETWORK.file_id == network_file_id(path):
+                net = NETWORK   # same file, unchanged on disk
+            else:
+                try:
+                    net = load_network(path)
+                except (OSError, ValueError) as exc:
+                    note = "HCE (EvalFile '%s' unusable: %s)" % (path, exc)
+        if net is not None:
+            note = "NNUE %s (H=%d)" % (net.path, net.hidden)
+        # The interpreter matters a lot for NNUE speed (CPython pays far
+        # more per accumulator element than PyPy), so report it.
+        note += " on %s" % platform.python_implementation()
+        if net is not NETWORK:
+            # Scores in the TT (and the history tables) belong to the old
+            # evaluator; reusing them would replay its results.
+            self.searcher.new_game()
+        set_network(net)
+        self.pos.refresh_nnue()
+        return note
 
     # -- time management -------------------------------------------------------
 
@@ -1288,6 +1683,10 @@ class UCIEngine:
 
     # -- command handlers --------------------------------------------------------
 
+    def print_eval_note(self):
+        print("info string eval: %s" % self.eval_note, flush=True)
+        self.eval_note_pending = False
+
     def cmd_uci(self):
         print("id name %s" % ENGINE_NAME, flush=True)
         print("id author %s" % ENGINE_AUTHOR, flush=True)
@@ -1297,15 +1696,27 @@ class UCIEngine:
               flush=True)
         print("option name MoveOverhead type spin default 50 min 0 max 5000",
               flush=True)
+        print("option name EvalFile type string default %s"
+              % (DEFAULT_EVALFILE or "<empty>"), flush=True)
+        print("option name UseNNUE type check default true", flush=True)
+        self.print_eval_note()
         print("uciok", flush=True)
 
-    def cmd_setoption(self, tokens):
+    SETOPTION_RE = re.compile(
+        r"\s*setoption\s+name\s+(.*?)(?:\s+value(?:\s(.*))?)?\s*$",
+        re.DOTALL)
+
+    def cmd_setoption(self, line):
         # setoption name <id> [value <x>]
+        # Parsed from the raw line (not whitespace-split tokens) so string
+        # values such as EvalFile paths keep runs of spaces / tabs intact.
+        m = self.SETOPTION_RE.match(line)
+        if not m:
+            return
         try:
-            name_idx = tokens.index("name") + 1
-            value_idx = tokens.index("value") if "value" in tokens else len(tokens)
-            name = " ".join(tokens[name_idx:value_idx]).lower()
-            value = " ".join(tokens[value_idx + 1:]) if "value" in tokens else ""
+            name = " ".join(m.group(1).split()).lower()
+            raw_value = m.group(2) or ""
+            value = raw_value.strip()
             if name == "thinktime":
                 self.think_time = max(0, int(value))
             elif name == "moveoverhead":
@@ -1315,6 +1726,20 @@ class UCIEngine:
                 self.searcher.tt_limit = \
                     mb * 1024 * 1024 // Searcher.TT_ENTRY_BYTES
                 self.searcher.tt.clear()
+            elif name == "evalfile":
+                if value == "<empty>" or not value:
+                    self.eval_file = ""
+                elif resolve_evalfile(raw_value) is not None:
+                    self.eval_file = raw_value   # exact path, spaces kept
+                else:
+                    self.eval_file = value
+                self.eval_note = self.apply_eval_options()
+                self.eval_note_pending = True
+            elif name == "usennue":
+                self.use_nnue = value.strip().lower() not in (
+                    "false", "0", "off", "no")
+                self.eval_note = self.apply_eval_options()
+                self.eval_note_pending = True
         except (ValueError, IndexError):
             pass
 
@@ -1391,6 +1816,7 @@ class UCIEngine:
                 line = input()
             except EOFError:
                 break
+            raw_line = line.rstrip("\r\n")
             line = line.strip()
             if not line:
                 continue
@@ -1401,9 +1827,11 @@ class UCIEngine:
                 if cmd == "uci":
                     self.cmd_uci()
                 elif cmd == "isready":
+                    if self.eval_note_pending:
+                        self.print_eval_note()
                     print("readyok", flush=True)
                 elif cmd == "setoption":
-                    self.cmd_setoption(args)
+                    self.cmd_setoption(raw_line)
                 elif cmd == "ucinewgame":
                     self.wait_for_search()
                     self.searcher.new_game()
@@ -1428,6 +1856,12 @@ class UCIEngine:
                     print("info string perft(%s) = %d in %.2fs (%d nps)" % (
                         args[0], n, dt, int(n / max(dt, 0.001))), flush=True)
                 elif cmd == "eval":
+                    nn = self.pos.evaluate_nn()
+                    if nn is not None:
+                        print("info string NNUE eval (side to move): %d cp"
+                              % nn, flush=True)
+                    print("info string HCE eval (side to move): %d cp"
+                          % self.pos.evaluate_hce(), flush=True)
                     print("info string static eval (side to move): %d cp"
                           % self.pos.evaluate(), flush=True)
             except Exception as exc:
