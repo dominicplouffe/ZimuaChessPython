@@ -113,6 +113,68 @@ class (quiets) do not compose — measure combinations before shipping them.
 The capstone gate caught it; ship nothing whose combined form was never
 measured.
 
+## NNUE evaluation → v1.8 (2026-12-08/09)
+
+Nets: 768→H→1 dual-perspective NNUE trained by `nnue/train.py` on Zimua
+self-play positions (`nnue/datagen.py`, ~3.97M recorded) re-scored by
+Stockfish at depth 9 (`nnue/label_stockfish.py`). The nets below used
+~1.8M labelled positions. Candidate is always the dev tip (main.py) with
+the given net in `nnue/zimua.nnue`; every match log from #36 on shows the
+net in use (`eval: NNUE ... (H=..)`). Matches #35 and #36–38 ran on the
+4-core training machine; #35a–h on a separate 4-core cloud container.
+PGNs for #36–38 are on the training machine (B batch 2's file was
+overwritten by a later run).
+
+| # | Date | Candidate | Baseline | Games | Result (W-L-D) | Elo (95% CI) | LOS | Verdict | Action taken |
+|---|------|-----------|----------|-------|----------------|--------------|-----|---------|--------------|
+| 35- | 2026-12-08 | gen1 net, H=32, unscaled | 1.3 | 300 | 123-135-42 | −14 (−51..+23) | 23% | **quarantined** | ran while Stockfish labelling used all 4 cores (load ~6.7); results meaningless — see lesson 2 |
+| 35 | 2026-12-08 | gen1 net, H=32, unscaled (idle machine) | 1.7 | 15 (stopped) | 2-12-1 | ≈ −280 | — | REGRESSION | triggered the diagnosis below |
+| 35a | 2026-12-08 | same net (reproduction, container) | 1.7 | 100 | 20-68-12 | −182 (−263..−116) | 0% | REGRESSION | reproduced; node counts identical to the training machine |
+| 35b | 2026-12-08 | dev tip without a net (HCE) | 1.7 | 100 | 43-34-23 | +31 (−29..+93) | 85% | sanity: OK | nothing else regressed |
+| 35c | 2026-12-08 | same net, 5000 nodes/move both sides | 1.7 | 100 | 40-47-13 | −24 (−90..+40) | 23% | — | at equal nodes the net was ~level (misread at first as "speed is the problem") |
+| 35d | 2026-12-08 | same net, output ×0.75 | 1.7 | 100 | 42-44-14 | −7 (−71..+57) | 41% | **scale is the problem** | ×0.75 recovered ~175 Elo at identical speed |
+| 35e | 2026-12-08 | same net, RFP + frontier futility off | 1.7 | 100 | 18-71-11 | −205 (−290..−137) | 0% | futility not the cause | — |
+| 35f | 2026-12-08 | same net, output ×0.6 | 1.7 | 100 | 31-48-21 | −60 (−124..+1) | 3% | too small | — |
+| 35g | 2026-12-08 | same net, output ×0.9 | 1.7 | 100 | 37-50-13 | −45 (−112..+18) | 8% | too large | 0.75 best of 0.6/0.75/0.9/1.0 |
+| 35h | 2026-12-08 | same net, aspiration 40→60, delta margin+values ×1.5 | 1.7 | 100 | 31-52-17 | −74 (−141..−12) | 1% | partial | widening margins helps less than scaling the net → `train.py --cp-scale` |
+| 36 | 2026-12-08 | net A: H=32, `--cp-scale 0.75 --wdl 0.1` | 1.7 | 300 | 129-120-51 | +10 (−25..+47) | 72% | inconclusive | scale fix confirmed (−182 → +10); tried bigger nets |
+| 37 | 2026-12-08 | net B: H=64, same settings (book seed 1) | 1.7 | 300 | 161-105-34 | +66 (+29..+104) | 100% | GAIN (batch) | confirmation batch |
+| 37b | 2026-12-08 | net B, batch 2 (book seed 2) (pooled: 600 games, 287-238-75, **+28, CI +2..+55, LOS ~98%**) | 1.7 | 300 | 126-133-41 | −8 (−45..+29) | 33% | pooled GAIN | batches differ by ~2.7σ — winner's curse on batch 1 |
+| 38 | 2026-12-09 | net C: H=128, same settings (book seed 2) | 1.7 | 300 | 149-113-38 | +42 (+5..+80) | 99% | GAIN (batch) | — |
+| 38b | 2026-12-09 | net C, batch 2 (book seed 1) (pooled: 600 games, 304-214-82, **+53, CI +27..+79**) | 1.7 | 300 | 155-101-44 | +63 (+27..+101) | 100% | pooled GAIN | — |
+
+Pooled figures for #37b and #38b were computed from the summed W-L-D with
+match.py's method.
+
+**Round-robin, 60+1 (tournament.py, ~75–82 games per net, partial
+standings):** 1.8.64 76% (+188), 1.8.32 70% (+147), 1.8.128 67% (+144);
+best hand-crafted versions 1.4 and 1.7 at +1/−2 (field-relative Elo).
+Every net version beat every hand-crafted version by a margin far outside
+the ±~90 per-engine uncertainty; the order among the three nets was
+within noise (head-to-heads of 9–11 games).
+
+**Release:** v1.8 = net B (H=64). Its 600-game pooled result passes the
+GAIN rule; sizes 32/64/128 were indistinguishable (the 100 ms matches
+favoured 128, the 60+1 round-robin 64), so the cheaper H=64 shipped. The
+experimental snapshots 1.8.32/1.8.64/1.8.128 were removed; 1.8.64 became
+1.8.
+
+**Lessons:**
+1. **An eval's scale is part of its interface.** Search margins tuned for
+   one eval silently mis-prune with another. Stockfish-labelled scores
+   (and a net trained on them) run ~1.3–1.5× larger than the HCE where it
+   matters (material imbalances), even though a regression over mostly
+   balanced positions said 104 cp/pawn. Check scale by match, not by
+   averages.
+2. **Never measure while anything else runs.** Labelling on all cores
+   produced match #35- and speed benchmarks that were pure noise (same
+   lesson as #24–25, again).
+3. **Equal-node matches can mislead about pruning.** #35c (equal nodes)
+   suggested speed was the problem; #35d (same speed, rescaled) showed it
+   was scale. Over-aggressive pruning costs less in a node-limited match.
+4. **Confirm big batch results** — #37 (+66) pooled to +28.
+5. **Gains grow with time control**: +28–53 at 100 ms, ~+145–190 at 60+1.
+
 ## Decision rules
 
 - **GAIN** (ship + snapshot): 95% CI entirely above zero, **or** LOS ≥ 95%

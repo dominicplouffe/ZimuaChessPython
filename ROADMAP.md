@@ -15,7 +15,7 @@ and keep only what actually wins games.
 | Board | 0x88 mailbox, incremental Zobrist hashing, incremental eval/phase |
 | Rules | Complete: castling, en passant (incl. pin edge cases), promotions, fifty-move, threefold repetition, stalemate, insufficient material — perft-verified against published counts and cross-validated move-by-move against python-chess |
 | Search | Iterative deepening, negamax + alpha-beta, PVS, quiescence with delta pruning, transposition table, null-move pruning (R=3 static), LMR, check extension, killer + history ordering, MVV-LVA, mate-distance pruning, correct mate scores |
-| Eval | Material + tapered PeSTO piece-square tables (incrementally maintained), tempo bonus |
+| Eval | Since v1.8: NNUE (768→64→1, incrementally updated accumulators, Stockfish-labelled self-play data; see X5). Fallback: material + tapered PeSTO piece-square tables + passed pawns (incrementally maintained), tempo bonus |
 | Draw handling | Repetition, fifty-move (with checkmate-on-100th-ply exception), insufficient material — inside the search |
 | Protocol | UCI: `uci`, `isready`, `setoption`, `ucinewgame`, `position`, `go` (movetime / wtime / btime / winc / binc / movestogo / depth / nodes / infinite), `stop`, `quit`; search on a thread so `stop` is instant; `ThinkTime` and `MoveOverhead` options; debug commands `d`, `perft`, `eval` |
 | Time management | movetime, fixed ThinkTime, clock budget `remaining/30 + 0.75·inc` capped at half the clock, don't-start-what-you-can't-finish iteration guard |
@@ -198,17 +198,26 @@ The classic C-engine speedup. In Python the constant-factor overhead of int
 objects eats most of the gain; a rewrite-sized change for a small win. PyPy
 (X1) delivers more for none of the risk.
 
-**X5. NNUE evaluation** — *Priority: won't do (in Python)*
-Modern engines' neural-net eval needs SIMD-speed inference per node;
-unreachable in pure Python at useful nps. A numpy-based hybrid is a research
-project, not an increment.
+**X5. NNUE evaluation** — ✅ **DONE 2026-12-09, shipped in v1.8** — *measured: +28 Elo (CI +2..+55) at 100 ms/move, ~+190 vs v1.7 at 60+1*
+The old "won't do" assessment assumed Stockfish-sized nets. A small one
+works in pure Python: 768 inputs per perspective → H hidden (CReLU) → 1,
+integer-quantized, with the two accumulators updated incrementally in
+make/unmake. Under PyPy an H=64 net costs ~15% more per node than the
+hand-crafted eval. Pipeline: self-play positions (`nnue/datagen.py`),
+Stockfish labels (`nnue/label_stockfish.py`), PyTorch training
+(`nnue/train.py`); see nnue/README.md and matches #35–38.
+Lessons: (1) the net must output the search's centipawn scale — an
+unscaled Stockfish-labelled net lost ~180 Elo, the same net ×0.75 played
+level (`--cp-scale 0.75`); (2) H=32/64/128 were within noise of each
+other; (3) the gain grows with time control.
 
 ---
 
-## 3. Status board (updated 2026-07-11 after the overnight session)
+## 3. Status board (updated 2026-07-11 after the overnight session; X5 row 2026-12-09)
 
 | ID | Item | Outcome |
 |----|------|---------|
+| X5 | NNUE evaluation | ✅ v1.8: H=64 net, +28 Elo (600 games, CI +2..+55) at 100 ms; ~+190 vs v1.7 in a 60+1 round-robin (all net sizes +145–190) |
 | X1 | PyPy | ✅ +269 Elo measured; default via wrappers |
 | E1 | Passed pawns | ✅ +72 Elo, shipped v1.1 |
 | E2 | King safety | ❌ shield shipped v1.2 (+30), removed in v1.6 — removal direction confirmed twice but the "+104" magnitude was twin-match amplification (see matches/README.md); true effect likely modest. Zone-attack v1 was −151. King safety fully open |
@@ -256,13 +265,16 @@ bench and a self-vs-self noise floor before spending a match on them.
 
 | Item | Notes |
 |------|-------|
+| **N1 NNUE output buckets** | Implemented (`train.py --buckets 8`, ZNN2), not yet match-tested; compare 8 vs 1 bucket at the same H on the same data |
+| **N2 More / better NNUE data** | Label all ~3.7M unique gen1 positions (3.97M recorded; v1.8 used ~1.8M), then a second self-play generation with the v1.8 net |
+| **N3 Retune search margins for the net** | Futility, delta-pruning and aspiration margins were tuned for the HCE; SPSA-style tuning of all of them plus the net scale |
 | **T1 Texel tuning on the matches/ archive** | Highest expected value in the dossier: fit PSTs/passers/values by logistic regression on own games (+ Stockfish-labeled positions), zero runtime cost. The `--nodes` match mode (T4) exists to validate the result cheaply |
 | U1 MultiPV | Analysis usability; no strength claim, no per-node cost |
 | U5 Smarter time management | Needs clock-TC support in match.py first (movetime matches can't measure it) |
 | Value tuning of existing terms | PASSED_/SHIELD_ magnitudes are guesses that happened to win; a systematic sweep could add real Elo without new cost |
 | U4 Ponder | Protocol state machine; free strength in GUI games |
 | E5 mobility, full SEE, X2 book, X3 tablebases | All carry the per-node-cost risk or big dependencies; attempt only with a plan to beat the meta-lesson |
-| S7 SMP, X4 bitboards, X5 NNUE | Won't do in pure Python |
+| S7 SMP, X4 bitboards | Won't do in pure Python |
 
 ---
 

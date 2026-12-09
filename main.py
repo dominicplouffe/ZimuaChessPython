@@ -1645,7 +1645,7 @@ class Searcher:
 # UCI protocol
 # ---------------------------------------------------------------------------
 
-VERSION = "1.8-dev"
+VERSION = "1.9-dev"
 ENGINE_NAME = "Zimua " + VERSION
 ENGINE_AUTHOR = "Dominic Plouffe"
 

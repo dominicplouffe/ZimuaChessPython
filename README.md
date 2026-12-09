@@ -2,7 +2,15 @@
 
 A complete UCI chess engine written in pure Python. The engine itself has
 **no dependencies**; the testing/match/tournament tooling needs
-`pip install -r requirements.txt` (python-chess, used as referee).
+`pip install -r requirements.txt` (python-chess, used as referee), and
+training the neural-network evaluation also needs
+`requirements-nnue.txt` (numpy, PyTorch).
+
+Since v1.8 Zimua evaluates positions with a small neural network (NNUE)
+that it learned from data instead of hand-written tables: **+28 Elo** over
+v1.7 in 600 games at 100 ms/move (CI +2..+55), and about **+190 Elo** over
+the strongest hand-crafted versions in a 60+1 round-robin. See
+[Neural-network evaluation](#neural-network-evaluation-nnue) below.
 
 See [ROADMAP.md](ROADMAP.md) for the current-state assessment and the
 prioritized improvement backlog.
@@ -29,7 +37,9 @@ prioritized improvement backlog.
 
 **Evaluation**
 
-- NNUE: a small quantized network (768 inputs per perspective → shared
+- NNUE (default since v1.8): the shipped net `nnue/zimua.nnue` has
+  H=64 and was trained on ~1.8M Stockfish-labelled positions from Zimua's
+  own self-play games. A small quantized network (768 inputs per perspective → shared
   feature transformer of width H → CReLU → 1 output, side-to-move
   relative), loaded from `nnue/zimua.nnue` with the standard library only
   (`struct`/`array`, "ZNN1" format, or "ZNN2" with B material-indexed
@@ -116,6 +126,41 @@ thinks, then `bestmove ...`.
 - `d` — print the board and FEN
 - `perft <n>` — count legal move paths to depth *n* (split by root move)
 - `eval` — static evaluation of the current position (NNUE and HCE scores when a net is loaded)
+
+## Neural-network evaluation (NNUE)
+
+The full pipeline is documented in [nnue/README.md](nnue/README.md); in
+short:
+
+1. **Self-play positions:** `pypy3 nnue/datagen.py --out data/gen1` plays Zimua against
+   itself from randomised openings and records quiet positions.
+2. **Labels:** `nnue/label_stockfish.py` re-scores every position with
+   Stockfish (depth 9 by default) — or keep Zimua's own search scores for
+   a purely self-taught net.
+3. **Training:** `nnue/train.py` (PyTorch, CPU is enough) trains the net
+   and exports the integer `.nnue` file the engine reads with the
+   standard library only. It self-checks that the engine's integer eval
+   matches the float model.
+4. **Testing:** copy the net to `nnue/zimua.nnue`; every match log shows
+   which eval each engine used (`eval: NNUE ... (H=64)`), then gate it
+   with `match.py` like any other change.
+
+What the v1.8 work established (details in
+[matches/README.md](matches/README.md)):
+
+- **Output scale matters.** Stockfish's centipawns run larger than the
+  hand-crafted eval's, and the search's margins were tuned for the
+  latter: the first net lost ~180 Elo to v1.7 for that reason alone, and
+  the same net scaled by 0.75 played level. Train with `--cp-scale 0.75`.
+- **Size:** H=32, 64 and 128 nets all beat v1.7 and were within noise of
+  each other; v1.8 ships H=64 (fastest of the strong ones).
+- **Time control:** the gain is larger at longer time controls (deeper
+  search makes a better eval pay off more).
+- `train.py --buckets 8` adds material-indexed output layers (ZNN2
+  format); not yet match-tested.
+
+The frozen releases in `versions/` each carry their own copy of their
+net, so retraining never changes them.
 
 ## Versions and match testing
 

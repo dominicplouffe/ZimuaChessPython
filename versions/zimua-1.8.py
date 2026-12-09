@@ -305,7 +305,7 @@ assert (NNUE_QA, NNUE_SCALE, NNUE_DIV, NNUE_MAX_EVAL) == (255, 400, 16320,
 
 # Default network file.  snapshot.py rewrites this line in frozen copies
 # (versions/zimua-X.py -> "zimua-X.nnue"); "" means "no default net".
-DEFAULT_EVALFILE = "zimua-1.8.128.nnue"
+DEFAULT_EVALFILE = "zimua-1.8.nnue"
 
 ENGINE_DIR = os.path.dirname(os.path.abspath(__file__))
 
@@ -1601,7 +1601,7 @@ class Searcher:
 # UCI protocol
 # ---------------------------------------------------------------------------
 
-VERSION = "1.8.128"
+VERSION = "1.8"
 ENGINE_NAME = "Zimua " + VERSION
 ENGINE_AUTHOR = "Dominic Plouffe"
 
