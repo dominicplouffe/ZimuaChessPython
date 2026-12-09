@@ -136,8 +136,11 @@ def main():
           % (os.path.relpath(dst, root), version))
     print("GUI wrapper    -> %s" % os.path.relpath(wrapper, root))
     if net_src is not None:
-        print("network        -> %s (from %s, H=%d)"
-              % (os.path.relpath(net_dst, root), net_src, net.hidden))
+        shape = "H=%d" % net.hidden
+        if getattr(net, "buckets", 1) > 1:
+            shape += ", B=%d" % net.buckets
+        print("network        -> %s (from %s, %s)"
+              % (os.path.relpath(net_dst, root), net_src, shape))
     else:
         print("network        -> none: snapshot uses the hand-crafted eval")
     print("next: python match.py --e1 main.py --e2 %s"

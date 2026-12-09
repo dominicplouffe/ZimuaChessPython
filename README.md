@@ -32,9 +32,10 @@ prioritized improvement backlog.
 - NNUE: a small quantized network (768 inputs per perspective → shared
   feature transformer of width H → CReLU → 1 output, side-to-move
   relative), loaded from `nnue/zimua.nnue` with the standard library only
-  (`struct`/`array`, "ZNN1" format). Two accumulators per position are
-  updated incrementally in make/unmake; trained with `nnue/train.py` on
-  self-play data from `nnue/datagen.py`
+  (`struct`/`array`, "ZNN1" format, or "ZNN2" with B material-indexed
+  output buckets: bucket = (pieces on board - 2) // 4). Two accumulators
+  per position are updated incrementally in make/unmake; trained with
+  `nnue/train.py` on self-play data from `nnue/datagen.py`
 - Fallback hand-crafted eval (used when no net is found or `UseNNUE` is
   off): tapered midgame/endgame PeSTO piece-square tables plus passed-pawn
   bonuses, updated incrementally in make/unmake

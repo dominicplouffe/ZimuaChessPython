@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Zimua NNUE trainer.
 
-Trains a (768 -> H)x2 -> 1 network on self-play data produced by
-nnue/datagen.py and exports it in the quantized "ZNN1" format read by the
-engine (main.py).  See nnue/README.md for the full contract.
+Trains a (768 -> H)x2 -> 1 network (with B material-selected output
+buckets) on self-play data produced by nnue/datagen.py and exports it in the
+quantized "ZNN1" (B = 1) or "ZNN2" (B > 1) format read by the engine
+(main.py).  See nnue/README.md for the full contract.
 
 Requires PyTorch + numpy (training tooling only; the engine stays stdlib).
 
@@ -37,8 +38,10 @@ QB = 64
 SCALE = 400
 FT_CLAMP = 32767.0 / QA     # round(w*QA) stays within int16
 OUT_CLAMP = 1.98            # round(w*QB) <= 127
-MAGIC = b"ZNN1"
-CACHE_VERSION = 2
+MAGIC = b"ZNN1"              # single output (B = 1)
+MAGIC2 = b"ZNN2"             # B output buckets
+MAX_BUCKETS = 64
+CACHE_VERSION = 3            # 3: per-position "bucket" array
 
 # piece char -> (rel_color for WHITE perspective, piece type)
 _PIECE = {
@@ -68,6 +71,17 @@ def white_features(board_field):
             out.append(base[ch] + rank * 8 + f)
             f += 1
     return out
+
+
+def raw_bucket(n):
+    """Output bucket for a position with n pieces (both kings included),
+    before clamping to the net's B: (n - 2) // 4, clamped to >= 0."""
+    return max(0, (n - 2) // 4)
+
+
+def bucket_of(n, nb):
+    """Output bucket for n pieces in a net with nb buckets."""
+    return min(raw_bucket(n), nb - 1)
 
 
 def flip_features_np(w):
@@ -208,6 +222,9 @@ def parse_files(files, args):
         "score": np.asarray(scores, dtype=np.float32),
         "result": np.asarray(results, dtype=np.float32),   # white POV
         "val": val,
+        # raw output bucket (n-2)//4 (0..7 for <= 32 pieces); the trainer
+        # clamps it to --buckets - 1
+        "bucket": np.maximum(0, (cnt.astype(np.int32) - 2) // 4).astype(np.int8),
     }
     if not keep.all():
         bad += int((~keep).sum())
@@ -257,9 +274,10 @@ def load_dataset(args):
 # Model
 # ----------------------------------------------------------------------------
 class ZimuaNet(torch.nn.Module):
-    def __init__(self, hidden):
+    def __init__(self, hidden, buckets=1):
         super().__init__()
         self.hidden = hidden
+        self.buckets = buckets
         # Quantization-aware training of the output layer: the forward pass
         # uses out_weight rounded to the engine's 1/QB grid (straight-through
         # gradient). Rounding only at export time biases the eval by ~10 cp
@@ -270,17 +288,21 @@ class ZimuaNet(torch.nn.Module):
         # FT weights: row f = feature f (matches ZNN1 row-major layout)
         self.ft_weight = torch.nn.Parameter(torch.randn(NUM_FEATURES, hidden) * 0.05)
         self.ft_bias = torch.nn.Parameter(torch.full((hidden,), 0.25))
-        self.out_weight = torch.nn.Parameter(
-            (torch.rand(2 * hidden) * 2 - 1) / math.sqrt(2 * hidden))
-        self.out_bias = torch.nn.Parameter(torch.zeros(1))
+        # Output layer: one 2H -> 1 weight set per material bucket.  All
+        # buckets start identical, so a fresh B-bucket net computes the same
+        # function as a fresh B = 1 net; they diverge during training.
+        row = (torch.rand(2 * hidden) * 2 - 1) / math.sqrt(2 * hidden)
+        self.out_weight = torch.nn.Parameter(row.repeat(buckets, 1))   # (B, 2H)
+        self.out_bias = torch.nn.Parameter(torch.zeros(buckets))       # (B,)
 
     def _acc(self, idx):
         w = torch.cat([self.ft_weight, self.ft_weight.new_zeros(1, self.hidden)], 0)
         return F.embedding_bag(idx, w, mode="sum") + self.ft_bias
 
-    def forward(self, widx, stm):
-        """widx: (B,32) long white-perspective indices (PAD padded);
-        stm: (B,) float 1.0 = white to move. Returns (B,) output units
+    def forward(self, widx, stm, bucket=None):
+        """widx: (N,32) long white-perspective indices (PAD padded);
+        stm: (N,) float 1.0 = white to move; bucket: (N,) long output
+        bucket in [0, B) (None = all 0). Returns (N,) output units
         (cp = out*400) from the side to move's perspective."""
         bidx = flip_features_np(widx)
         aw = self._acc(widx)
@@ -292,7 +314,12 @@ class ZimuaNet(torch.nn.Module):
         ow = self.out_weight
         if self.fake_quant:
             ow = ow + (torch.round(ow * QB) / QB - ow).detach()
-        return h @ ow + self.out_bias
+        if self.buckets == 1:
+            return h @ ow[0] + self.out_bias[0]
+        if bucket is None:
+            bucket = torch.zeros(h.shape[0], dtype=torch.long)
+        return (h * ow.index_select(0, bucket)).sum(1) + \
+            self.out_bias.index_select(0, bucket)
 
     @torch.no_grad()
     def clamp_(self):
@@ -312,29 +339,43 @@ def targets(score, result, stm, lam, K):
 def quantize(model):
     ftw = torch.round(model.ft_weight.detach() * QA).to(torch.int64).numpy()
     ftb = torch.round(model.ft_bias.detach() * QA).to(torch.int64).numpy()
-    ow = torch.round(model.out_weight.detach() * QB).to(torch.int64).numpy()
-    ob = int(round(float(model.out_bias.detach()[0]) * QA * QB))
+    ow = torch.round(model.out_weight.detach() * QB).to(torch.int64).numpy()   # (B, 2H)
+    ob = [int(round(float(b) * QA * QB)) for b in model.out_bias.detach()]
     for name, a, lim in (("ft_weight", ftw, 32767), ("ft_bias", ftb, 32767),
                          ("out_weight", ow, 32767)):
         if a.min() < -lim or a.max() > lim:
             raise ValueError("%s out of int16 range" % name)
-    if not (-2**31 <= ob < 2**31):
+    if not all(-2**31 <= b < 2**31 for b in ob):
         raise ValueError("out_bias out of int32 range")
     return ftw, ftb, ow, ob
 
 
-def export_znn1(model, path):
+def export_net(model, path):
+    """Write ZNN1 (one bucket; byte-identical to the pre-bucket format) or
+    ZNN2 (B > 1 buckets).  Returns the file size."""
     H = model.hidden
+    B = model.buckets
     ftw, ftb, ow, ob = quantize(model)
-    blob = b"".join([
-        MAGIC,
-        struct.pack("<i", H),
-        ftw.astype("<i2").tobytes(),     # (768, H) row-major: f*H + j
-        ftb.astype("<i2").tobytes(),
-        ow.astype("<i2").tobytes(),
-        struct.pack("<i", ob),
-    ])
-    assert len(blob) == 4 + 4 + 2 * (768 * H + H + 2 * H) + 4
+    if B == 1:
+        blob = b"".join([
+            MAGIC,
+            struct.pack("<i", H),
+            ftw.astype("<i2").tobytes(),     # (768, H) row-major: f*H + j
+            ftb.astype("<i2").tobytes(),
+            ow[0].astype("<i2").tobytes(),
+            struct.pack("<i", ob[0]),
+        ])
+        assert len(blob) == 4 + 4 + 2 * (768 * H + H + 2 * H) + 4
+    else:
+        blob = b"".join([
+            MAGIC2,
+            struct.pack("<ii", H, B),
+            ftw.astype("<i2").tobytes(),
+            ftb.astype("<i2").tobytes(),
+            ow.astype("<i2").tobytes(),      # (B, 2H) row-major: b*2H + k
+            struct.pack("<%di" % B, *ob),
+        ])
+        assert len(blob) == 12 + 2 * (768 * H + H + 2 * H * B) + 4 * B
     d = os.path.dirname(os.path.abspath(path))
     os.makedirs(d, exist_ok=True)
     tmp = path + ".tmp"
@@ -345,35 +386,50 @@ def export_znn1(model, path):
 
 
 # --- pure-python (stdlib) reference of the engine formula -------------------
-def load_znn1_stdlib(path):
+def load_net_stdlib(path):
+    """Stdlib loader for ZNN1 and ZNN2.  Returns (H, B, ftw, ftb, ow, ob)
+    with ow a list of B lists of 2H ints and ob a list of B ints."""
     from array import array
     with open(path, "rb") as fh:
         blob = fh.read()
-    if blob[:4] != MAGIC:
+    magic = blob[:4]
+    if magic == MAGIC:
+        H = struct.unpack_from("<i", blob, 4)[0]
+        B, hdr = 1, 8
+    elif magic == MAGIC2:
+        H, B = struct.unpack_from("<ii", blob, 4)
+        hdr = 12
+        if not 1 <= B <= MAX_BUCKETS:
+            raise ValueError("bad bucket count %d" % B)
+    else:
         raise ValueError("bad magic")
-    H = struct.unpack_from("<i", blob, 4)[0]
-    expect = 8 + 2 * (768 * H + 3 * H) + 4
+    if not 1 <= H <= 4096:
+        raise ValueError("bad hidden size %d" % H)
+    n16 = 768 * H + H + 2 * H * B
+    expect = hdr + 2 * n16 + 4 * B
     if len(blob) != expect:
         raise ValueError("bad length %d != %d" % (len(blob), expect))
     a = array("h")
-    a.frombytes(blob[8:8 + 2 * (768 * H + 3 * H)])
+    a.frombytes(blob[hdr:hdr + 2 * n16])
     if sys.byteorder != "little":
         a.byteswap()
     a = a.tolist()
     ftw = [a[f * H:(f + 1) * H] for f in range(768)]
     off = 768 * H
     ftb = a[off:off + H]
-    ow = a[off + H:off + 3 * H]
-    ob = struct.unpack_from("<i", blob, len(blob) - 4)[0]
-    return H, ftw, ftb, ow, ob
+    off += H
+    ow = [a[off + b * 2 * H:off + (b + 1) * 2 * H] for b in range(B)]
+    ob = list(struct.unpack_from("<%di" % B, blob, hdr + 2 * n16))
+    return H, B, ftw, ftb, ow, ob
 
 
 def engine_eval_fen(net, fen):
     """Independent stdlib re-implementation of the engine NNUE eval."""
-    H, ftw, ftb, ow, ob = net
+    H, B, ftw, ftb, ows, obs = net
     board, side = fen.split()[:2]
     accw = list(ftb)
     accb = list(ftb)
+    npieces = 0
     rank, f = 7, 0
     for ch in board:
         if ch == "/":
@@ -383,6 +439,7 @@ def engine_eval_fen(net, fen):
         if ch.isdigit():
             f += int(ch)
             continue
+        npieces += 1
         white = ch.isupper()
         pt = "pnbrqk".index(ch.lower())
         sq = rank * 8 + f
@@ -393,6 +450,8 @@ def engine_eval_fen(net, fen):
             accw[j] += rw[j]
             accb[j] += rb[j]
         f += 1
+    bk = min(max(0, (npieces - 2) // 4), B - 1)
+    ow, ob = ows[bk], obs[bk]
     us, them = (accw, accb) if side == "w" else (accb, accw)
     s = ob
     for j in range(H):
@@ -404,31 +463,56 @@ def engine_eval_fen(net, fen):
         s += v * ow[H + j]
     num = s * SCALE
     den = QA * QB
-    return num // den if num >= 0 else -((-num) // den)   # truncate toward zero
+    cp = num // den if num >= 0 else -((-num) // den)   # truncate toward zero
+    return max(-20000, min(20000, cp))                   # engine clamp
+
+
+def select_check_rows(data, n, nb):
+    """Indices into val_fens for the self-check: the first n, plus up to 10
+    per output bucket (so sparse endgame buckets are covered too)."""
+    k = len(data["val_fens"])
+    sel = list(range(min(n, k)))
+    if nb > 1 and k:
+        bk = np.minimum(data["bucket"][data["val_fen_rows"]].astype(np.int64), nb - 1)
+        have = set(sel)
+        for b in range(nb):
+            extra = [int(i) for i in np.nonzero(bk == b)[0][:10] if int(i) not in have]
+            sel.extend(extra)
+            have.update(extra)
+    return sel
 
 
 def self_check(model, path, data, n=200):
-    net = load_znn1_stdlib(path)
-    fens = list(data["val_fens"][:n])
-    rows = data["val_fen_rows"][:n]
+    net = load_net_stdlib(path)
+    if net[1] != model.buckets or net[0] != model.hidden:
+        raise ValueError("exported file H/B mismatch")
+    sel = select_check_rows(data, n, model.buckets)
+    fens = [str(data["val_fens"][i]) for i in sel]
+    rows = data["val_fen_rows"][sel] if sel else data["val_fen_rows"][:0]
     if not fens:
         print("self-check: no validation FENs available; skipped")
         return None
     with torch.no_grad():
         idx = torch.from_numpy(data["idx"][rows].astype(np.int64))
         stm = torch.from_numpy(data["stm"][rows].astype(np.float32))
-        fcp = (model(idx, stm) * SCALE).numpy()
+        bkt = torch.from_numpy(np.minimum(data["bucket"][rows].astype(np.int64),
+                                          model.buckets - 1))
+        fcp = (model(idx, stm, bkt) * SCALE).numpy()
     diffs = []
     for fen, fc in zip(fens, fcp):
         ic = engine_eval_fen(net, fen)
         diffs.append(abs(ic - float(fc)))
     # symmetry check: colour-flipped position must give the same stm eval
     asym = 0
-    for fen in fens[:50]:
+    for fen in fens[:50] + fens[n:]:
         asym = max(asym, abs(engine_eval_fen(net, fen) - engine_eval_fen(net, mirror_fen(fen))))
     mx, mean = max(diffs), sum(diffs) / len(diffs)
-    print("self-check (%d val positions): float-vs-int cp max |diff| %.2f, mean %.2f; "
-          "mirror asymmetry max %d cp" % (len(diffs), mx, mean, asym))
+    used = sorted(set(min(raw_bucket(sum(c.isalpha() for c in f.split()[0])),
+                          net[1] - 1) for f in fens))
+    print("self-check (%d val positions, %s, buckets covered %s): float-vs-int cp "
+          "max |diff| %.2f, mean %.2f; mirror asymmetry max %d cp"
+          % (len(diffs), "ZNN1" if net[1] == 1 else "ZNN2 B=%d" % net[1],
+             used, mx, mean, asym))
     return mx, mean, asym
 
 
@@ -443,10 +527,13 @@ def mirror_fen(fen):
 # ----------------------------------------------------------------------------
 # Training
 # ----------------------------------------------------------------------------
-def evaluate(model, tensors, rows, args):
-    idx_all, stm_all, score_all, res_all = tensors
+def evaluate(model, tensors, rows, args, per_bucket=False):
+    idx_all, stm_all, score_all, res_all, bkt_all = tensors
     model.eval()
     tot, n = 0.0, 0
+    nb = model.buckets
+    bsum = torch.zeros(nb, dtype=torch.float64)
+    bcnt = torch.zeros(nb, dtype=torch.float64)
     preds, scs = [], []
     with torch.no_grad():
         for s in range(0, len(rows), args.batch_size):
@@ -454,14 +541,22 @@ def evaluate(model, tensors, rows, args):
             idx = idx_all[r].long()
             stm = stm_all[r]
             sc = score_all[r]
-            out = model(idx, stm)
+            bk = bkt_all[r].long()
+            out = model(idx, stm, bk)
             t = targets(sc, res_all[r], stm, args.wdl, args.scale)
             p = torch.sigmoid(out * SCALE / (args.scale * args.cp_scale))
-            tot += float(((p - t).abs() ** args.power).sum())
+            le = (p - t).abs() ** args.power
+            tot += float(le.sum())
+            if per_bucket:
+                bsum.index_add_(0, bk, le.double())
+                bcnt.index_add_(0, bk, torch.ones_like(le, dtype=torch.float64))
             n += len(r)
             preds.append(out * SCALE / args.cp_scale)  # back on the label scale
             scs.append(sc)
     model.train()
+    if per_bucket:
+        return bcnt.long().tolist(), [float(a / c) if c else float("nan")
+                                      for a, c in zip(bsum, bcnt)]
     if n == 0:
         return float("nan"), float("nan"), float("nan"), float("nan")
     pc = torch.cat(preds)
@@ -481,6 +576,10 @@ def main():
     ap.add_argument("--data", nargs="+", default=["data/gen1"],
                     help="data dir(s) and/or glob(s); all *.txt are read")
     ap.add_argument("--hidden", type=int, default=64)
+    ap.add_argument("--buckets", type=int, default=1,
+                    help="output buckets selected by piece count, "
+                         "bucket = min((pieces-2)//4, B-1); 1 = single output "
+                         "(exports ZNN1), >1 exports ZNN2")
     ap.add_argument("--epochs", type=int, default=20)
     ap.add_argument("--batch-size", type=int, default=16384)
     ap.add_argument("--lr", type=float, default=1e-3)
@@ -511,6 +610,12 @@ def main():
     ap.add_argument("--no-cache", action="store_true")
     ap.add_argument("--check-positions", type=int, default=200)
     args = ap.parse_args()
+    if not 1 <= args.buckets <= MAX_BUCKETS:
+        sys.exit("--buckets must be in 1..%d" % MAX_BUCKETS)
+    if args.buckets > 8:
+        print("warning: --buckets %d > 8: buckets 8..%d are never selected "
+              "by a legal position (at most 32 pieces) and stay untrained"
+              % (args.buckets, args.buckets - 1), flush=True)
 
     torch.set_num_threads(max(1, args.threads))
     torch.manual_seed(args.seed)
@@ -521,7 +626,8 @@ def main():
     val_mask = data["val"]
     train_rows = np.nonzero(~val_mask)[0]
     val_rows = np.nonzero(val_mask)[0]
-    print("train %d  val %d" % (len(train_rows), len(val_rows)), flush=True)
+    print("train %d  val %d  buckets %d" % (len(train_rows), len(val_rows), args.buckets),
+          flush=True)
     if len(train_rows) == 0:
         sys.exit("no training positions")
 
@@ -530,16 +636,31 @@ def main():
         torch.from_numpy(data["stm"].astype(np.float32)),
         torch.from_numpy(data["score"].astype(np.float32)),
         torch.from_numpy(data["result"].astype(np.float32)),
+        torch.from_numpy(np.minimum(data["bucket"].astype(np.int64), args.buckets - 1)),
     )
-    idx_all, stm_all, score_all, res_all = tensors
+    idx_all, stm_all, score_all, res_all, bkt_all = tensors
 
-    model = ZimuaNet(args.hidden)
+    model = ZimuaNet(args.hidden, args.buckets)
     model.fake_quant = not args.no_qat
     if args.resume:
         ck = torch.load(args.resume, map_location="cpu")
         if ck.get("hidden") != args.hidden:
             sys.exit("checkpoint hidden=%s != --hidden %d" % (ck.get("hidden"), args.hidden))
-        model.load_state_dict(ck["model"])
+        sd = dict(ck["model"])
+        # Pre-bucket checkpoints store out_weight (2H,) and out_bias (1,).
+        if sd["out_weight"].dim() == 1:
+            sd["out_weight"] = sd["out_weight"].unsqueeze(0)
+        ckb = sd["out_weight"].shape[0]
+        if ckb != args.buckets:
+            if ckb != 1:
+                sys.exit("checkpoint has %d output buckets != --buckets %d"
+                         % (ckb, args.buckets))
+            # single-output checkpoint: copy its output layer to every bucket
+            sd["out_weight"] = sd["out_weight"].repeat(args.buckets, 1)
+            sd["out_bias"] = sd["out_bias"].reshape(1).repeat(args.buckets)
+            print("broadcast the checkpoint's single output layer to %d buckets"
+                  % args.buckets)
+        model.load_state_dict(sd)
         print("resumed from %s" % args.resume)
     model.clamp_()
 
@@ -564,7 +685,7 @@ def main():
                 g["lr"] = lr_at(step)
             idx = idx_all[r].long()
             stm = stm_all[r]
-            out = model(idx, stm)
+            out = model(idx, stm, bkt_all[r])
             t = targets(score_all[r], res_all[r], stm, args.wdl, args.scale)
             p = torch.sigmoid(out * SCALE / (args.scale * args.cp_scale))
             loss = ((p - t).abs() ** args.power).mean()
@@ -580,12 +701,24 @@ def main():
               "lr %.2e  %.1fs" % (ep, tot / max(1, n), vl, sign, corr, mae, lr_at(step),
                                   time.time() - t0), flush=True)
         if args.checkpoint:
-            torch.save({"model": model.state_dict(), "hidden": args.hidden, "epoch": ep,
+            torch.save({"model": model.state_dict(), "hidden": args.hidden,
+                        "buckets": args.buckets, "epoch": ep,
                         "args": vars(args)}, args.checkpoint)
 
     model.eval()
-    size = export_znn1(model, args.out)
-    print("exported %s (%d bytes, H=%d)" % (args.out, size, args.hidden))
+    cnts, losses = evaluate(model, tensors, val_rows, args, per_bucket=True)
+    print("val per bucket (pieces: positions, loss):")
+    for b in range(args.buckets):
+        lo = 2 + 4 * b
+        if lo > 32:
+            print("  bucket %d (unreachable: needs > 32 pieces)" % b)
+            continue
+        hi = "32" if b == args.buckets - 1 else str(min(lo + 3, 32))
+        print("  bucket %d (%2d-%-2s): %7d  %s" % (
+            b, lo, hi, cnts[b], ("%.6f" % losses[b]) if cnts[b] else "-"))
+    size = export_net(model, args.out)
+    print("exported %s (%d bytes, %s, H=%d, B=%d)" % (
+        args.out, size, "ZNN1" if args.buckets == 1 else "ZNN2", args.hidden, args.buckets))
     res = self_check(model, args.out, data, args.check_positions)
     if res is not None:
         mx, mean, asym = res

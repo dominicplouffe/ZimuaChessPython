@@ -272,9 +272,12 @@ for _ptype in range(1, 7):
 # ---------------------------------------------------------------------------
 # NNUE evaluation (efficiently updatable neural network)
 #
-# Network (the "ZNN1" contract shared with nnue/train.py):
+# Network (the "ZNN1"/"ZNN2" contract shared with nnue/train.py):
 #   768 binary inputs per perspective -> shared feature transformer (H)
 #   -> [CReLU(us) ++ CReLU(them)] (2H) -> 1 output, side-to-move relative.
+#   ZNN2 nets have B output buckets (B separate 2H->1 output layers); the
+#   bucket is chosen by material: n = pieces on the board incl. both kings,
+#   bucket = min((n - 2) // 4, B - 1).  ZNN1 is the B = 1 case.
 #   Feature index, white perspective: (rel_color*6 + pt)*64 + sq64 where
 #   rel_color = 0 for white pieces; black perspective: rel_color = 0 for
 #   black pieces and the square is flipped vertically (sq64 ^ 56).
@@ -284,16 +287,22 @@ for _ptype in range(1, 7):
 #   s = sum(clamp(acc, 0, QA) * out_w) over us then them + out_bias_q,
 #   eval_cp = s * SCALE / (QA * QB), truncated toward zero.
 #
-# File layout (little-endian): b"ZNN1", int32 H, int16[768*H] ft weights
-# (feature-major), int16[H] ft bias, int16[2H] out weights (us, them),
-# int32 out bias.
+# File layout (little-endian):
+#   ZNN1: b"ZNN1", int32 H, int16[768*H] ft weights (feature-major),
+#         int16[H] ft bias, int16[2H] out weights (us, them), int32 out bias.
+#   ZNN2: b"ZNN2", int32 H, int32 B, int16[768*H] ft weights, int16[H] ft
+#         bias, int16[B*2H] out weights (bucket b at [b*2H, (b+1)*2H), us
+#         then them), int32[B] out biases.
 #
 # Each Position keeps two accumulators (acc_w, acc_b: lists of H ints),
 # updated incrementally by make(); every update builds NEW lists so the old
-# ones can sit in the undo tuple and be restored by unmake() for free.
+# ones can sit in the undo tuple and be restored by unmake() for free.  It
+# also keeps the piece count (npieces) used to pick the output bucket.
 # ---------------------------------------------------------------------------
 
 NNUE_MAGIC = b"ZNN1"
+NNUE_MAGIC2 = b"ZNN2"
+NNUE_MAX_BUCKETS = 64
 NNUE_QA = 255
 NNUE_QB = 64
 NNUE_SCALE = 400
@@ -333,18 +342,26 @@ def resolve_evalfile(name):
     return None
 
 
-class Network:
-    """Quantized ZNN1 network plus per-(piece, 0x88 square) row tables."""
+def nnue_bucket(npieces, buckets):
+    """Output bucket for a position with `npieces` pieces (kings
+    included) in a net with `buckets` buckets."""
+    b = (npieces - 2) // 4
+    return 0 if b < 0 else (b if b < buckets else buckets - 1)
 
-    def __init__(self, path, hidden, ft_rows, ft_bias, out_us, out_them,
-                 out_bias):
+
+class Network:
+    """Quantized ZNN1/ZNN2 network plus per-(piece, 0x88 square) row
+    tables.  `outs[b]` = (out_us, out_them, out_bias) of bucket b."""
+
+    def __init__(self, path, hidden, ft_rows, ft_bias, outs):
         self.path = path
         self.hidden = hidden
+        self.buckets = len(outs)
         self.ft_rows = ft_rows      # 768 lists of H ints
         self.ft_bias = ft_bias      # H ints
-        self.out_us = out_us        # H ints
-        self.out_them = out_them    # H ints
-        self.out_bias = out_bias    # int
+        self.outs = outs            # B tuples (H ints, H ints, int)
+        # Bucket 0 (the only one of a ZNN1 net), kept for convenience.
+        self.out_us, self.out_them, self.out_bias = outs[0]
         # rows_w[piece][sq] / rows_b[piece][sq]: the feature-transformer row
         # of that piece on that 0x88 square, white / black perspective.
         # (Shared references to ft_rows, not copies.)
@@ -359,40 +376,56 @@ class Network:
                     ft_rows[(color * 6 + pt) * 64 + s64]
                 self.rows_b[piece][sq] = \
                     ft_rows[((color ^ 1) * 6 + pt) * 64 + (s64 ^ 56)]
-        # Bundle used by Position.evaluate().
-        self.out = (out_us, out_them, out_bias)
+        # Bundle used by Position.evaluate(): the (out_us, out_them,
+        # out_bias) tuple to use, indexed directly by the piece count
+        # (0..64, so even odd FENs index safely).
+        self.out = tuple(outs[nnue_bucket(n, self.buckets)]
+                         for n in range(65))
 
 
 def load_network(path):
-    """Read a ZNN1 file with the standard library only.  Raises ValueError
-    on a malformed file and OSError if it cannot be read."""
+    """Read a ZNN1 or ZNN2 file with the standard library only.  Raises
+    ValueError on a malformed file and OSError if it cannot be read."""
     with open(path, "rb") as f:
         data = f.read()
-    if len(data) < 8 or data[:4] != NNUE_MAGIC:
-        raise ValueError("not a ZNN1 network (bad magic)")
+    magic = data[:4]
+    if len(data) < 8 or magic not in (NNUE_MAGIC, NNUE_MAGIC2):
+        raise ValueError("not a ZNN1/ZNN2 network (bad magic)")
     hidden = struct.unpack_from("<i", data, 4)[0]
     if not 1 <= hidden <= 4096:
         raise ValueError("bad hidden size %d" % hidden)
-    n16 = 768 * hidden + hidden + 2 * hidden
-    expected = 8 + 2 * n16 + 4
+    if magic == NNUE_MAGIC:
+        buckets = 1
+        start = 8
+    else:
+        if len(data) < 12:
+            raise ValueError("truncated ZNN2 header")
+        buckets = struct.unpack_from("<i", data, 8)[0]
+        if not 1 <= buckets <= NNUE_MAX_BUCKETS:
+            raise ValueError("bad bucket count %d" % buckets)
+        start = 12
+    n16 = 768 * hidden + hidden + buckets * 2 * hidden
+    expected = start + 2 * n16 + 4 * buckets
     if len(data) != expected:
-        raise ValueError("bad file length %d (expected %d for H=%d)"
-                         % (len(data), expected, hidden))
+        raise ValueError("bad file length %d (expected %d for H=%d, B=%d)"
+                         % (len(data), expected, hidden, buckets))
     arr = array("h")
     if arr.itemsize != 2:
         raise ValueError("platform has no 16-bit array type")
-    arr.frombytes(data[8:8 + 2 * n16])
+    arr.frombytes(data[start:start + 2 * n16])
     if sys.byteorder != "little":
         arr.byteswap()
     vals = arr.tolist()
-    out_bias = struct.unpack_from("<i", data, 8 + 2 * n16)[0]
+    biases = struct.unpack_from("<%di" % buckets, data, start + 2 * n16)
     nft = 768 * hidden
     ft_rows = [vals[f * hidden:(f + 1) * hidden] for f in range(768)]
     ft_bias = vals[nft:nft + hidden]
-    out_us = vals[nft + hidden:nft + 2 * hidden]
-    out_them = vals[nft + 2 * hidden:nft + 3 * hidden]
-    net = Network(path, hidden, ft_rows, ft_bias, out_us, out_them,
-                  out_bias)
+    outs = []
+    for b in range(buckets):
+        o = nft + hidden + b * 2 * hidden
+        outs.append((vals[o:o + hidden], vals[o + hidden:o + 2 * hidden],
+                     biases[b]))
+    net = Network(path, hidden, ft_rows, ft_bias, outs)
     net.file_id = network_file_id(path)
     return net
 
@@ -457,6 +490,7 @@ class Position:
 
         self.wpawns = 0
         self.bpawns = 0
+        npieces = 0
 
         rank, file = 7, 0
         for ch in parts[0]:
@@ -470,6 +504,7 @@ class Position:
                 sq = (rank << 4) | file
                 self.board[sq] = piece
                 self.counts[piece] += 1
+                npieces += 1
                 self.mg += MG_TABLE[piece][sq]
                 self.eg += EG_TABLE[piece][sq]
                 self.phase += PHASE_WEIGHT[piece & 7]
@@ -480,6 +515,11 @@ class Position:
                 elif piece == BP:
                     self.bpawns |= 1 << SQ64[sq]
                 file += 1
+        # Pieces on the board, kings included (selects the NNUE output
+        # bucket).  make()/unmake() adjust it on captures only.  Capped at
+        # 64 so a malformed FEN (ranks overflowing 8 files) still indexes
+        # Network.out (0..64) safely; a legal board never exceeds 32.
+        self.npieces = npieces if npieces < 64 else 64
 
         self.side = WHITE if len(parts) < 2 or parts[1] == "w" else BLACK
         self.castling = 0
@@ -801,6 +841,7 @@ class Position:
             self.eg -= EG_TABLE[captured][to]
             self.phase -= PHASE_WEIGHT[captured & 7]
             self.counts[captured] -= 1
+            self.npieces -= 1
             if captured == WP:
                 self.wpawns &= ~(1 << SQ64[to])
             elif captured == BP:
@@ -840,6 +881,7 @@ class Position:
             self.mg -= MG_TABLE[cap_piece][cap_sq]
             self.eg -= EG_TABLE[cap_piece][cap_sq]
             self.counts[cap_piece] -= 1
+            self.npieces -= 1
             if color == WHITE:
                 self.bpawns &= ~(1 << SQ64[cap_sq])
             else:
@@ -969,12 +1011,14 @@ class Position:
         board[to] = captured
         if captured:
             self.counts[captured] += 1
+            self.npieces += 1
 
         if flag == FLAG_EP:
             cap_sq = to - 16 if color == WHITE else to + 16
             cap_piece = PAWN | ((color ^ 1) << 3)
             board[cap_sq] = cap_piece
             self.counts[cap_piece] += 1
+            self.npieces += 1
         elif flag == FLAG_CASTLE:
             if to == frm + 2:
                 r_frm, r_to = frm + 3, frm + 1
@@ -1093,7 +1137,7 @@ class Position:
         else:
             us = self.acc_b
             them = self.acc_w
-        w_us, w_them, s = out
+        w_us, w_them, s = out[self.npieces]   # output bucket by material
         for i in self.nn_range:
             a = us[i]
             if a > 0:
@@ -1645,6 +1689,8 @@ class UCIEngine:
                     note = "HCE (EvalFile '%s' unusable: %s)" % (path, exc)
         if net is not None:
             note = "NNUE %s (H=%d)" % (net.path, net.hidden)
+            if net.buckets > 1:
+                note = note[:-1] + ", B=%d)" % net.buckets
         # The interpreter matters a lot for NNUE speed (CPython pays far
         # more per accumulator element than PyPy), so report it.
         note += " on %s" % platform.python_implementation()

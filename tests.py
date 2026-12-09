@@ -436,13 +436,18 @@ def test_uci():
 TEST_NET_H = 16
 
 
-def write_test_net(path, hidden=TEST_NET_H, seed=2026):
-    """Deterministic ZNN1 test network (format per main.py / train.py).
+def write_test_net(path, hidden=TEST_NET_H, seed=2026, buckets=None):
+    """Deterministic test network (format per main.py / train.py): ZNN1
+    when `buckets` is None, else ZNN2 with that many output buckets.
 
     Neurons 0-3 count the perspective's own material (out weights +127 for
     'us', -127 for 'them': roughly 75 cp per pawn), the rest are small
     random noise -- so searches behave like a weak real eval instead of
-    exploding on pure noise, while every weight path is still exercised."""
+    exploding on pure noise, while every weight path is still exercised.
+    The ZNN1 net (and bucket 0 of a ZNN2 net with the same seed) is
+    byte-for-byte what earlier versions of this generator wrote.  Further
+    buckets get their own noise weights, a different material weight and
+    a different bias, so each bucket evaluates distinctly."""
     rng = random.Random(seed)
     val = (6, 18, 18, 30, 54, 0)
     ft = []
@@ -455,12 +460,25 @@ def write_test_net(path, hidden=TEST_NET_H, seed=2026):
     out_us = [127 if j < 4 else rng.randint(-4, 4) for j in range(hidden)]
     out_them = [-127 if j < 4 else rng.randint(-4, 4)
                 for j in range(hidden)]
+    bias = rng.randint(-300, 300)
+    outs = [(out_us, out_them, bias)]
+    for b in range(1, buckets or 1):
+        mat = 127 - 9 * b
+        outs.append(([mat if j < 4 else rng.randint(-6, 6)
+                      for j in range(hidden)],
+                     [-mat if j < 4 else rng.randint(-6, 6)
+                      for j in range(hidden)],
+                     rng.randint(-3000, 3000)))
     with open(path, "wb") as f:
-        f.write(b"ZNN1" + struct.pack("<i", hidden))
+        if buckets is None:
+            f.write(b"ZNN1" + struct.pack("<i", hidden))
+        else:
+            f.write(b"ZNN2" + struct.pack("<ii", hidden, buckets))
         f.write(struct.pack("<%dh" % len(ft), *ft))
         f.write(struct.pack("<%dh" % hidden, *ftb))
-        f.write(struct.pack("<%dh" % (2 * hidden), *(out_us + out_them)))
-        f.write(struct.pack("<i", rng.randint(-300, 300)))
+        for o_us, o_them, _ in outs:
+            f.write(struct.pack("<%dh" % (2 * hidden), *(o_us + o_them)))
+        f.write(struct.pack("<%di" % len(outs), *[o[2] for o in outs]))
 
 
 def mirror_fen(fen):
@@ -484,6 +502,9 @@ def reference_nn_eval(net, fen):
     hidden = net.hidden
     acc = {0: list(net.ft_bias), 1: list(net.ft_bias)}
     rows = fen.split()[0].split("/")
+    npieces = sum(ch.isalpha() for ch in fen.split()[0])
+    bucket = min(max((npieces - 2) // 4, 0), net.buckets - 1)
+    out_us, out_them, out_bias = net.outs[bucket]
     for r, row in enumerate(rows):
         rank = 7 - r
         f = 0
@@ -502,10 +523,10 @@ def reference_nn_eval(net, fen):
             f += 1
     us, them = (acc[0], acc[1]) if fen.split()[1] == "w" else \
         (acc[1], acc[0])
-    s = net.out_bias
+    s = out_bias
     for j in range(hidden):
-        s += min(max(us[j], 0), 255) * net.out_us[j]
-        s += min(max(them[j], 0), 255) * net.out_them[j]
+        s += min(max(us[j], 0), 255) * out_us[j]
+        s += min(max(them[j], 0), 255) * out_them[j]
     v = abs(s) * 400 // (255 * 64)
     v = v if s >= 0 else -v
     return max(-20000, min(20000, v))
@@ -524,21 +545,30 @@ NN_FENS = [
     "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1",
 ]
 
+# Sparse positions so every output bucket of a B=8 net is reached
+# (piece counts 2, 3, 5, 6, 10, 16, 20, 25 -> buckets 0,0,0,1,2,3,4,5;
+# the full-board NN_FENS add buckets 6-7).
+NN_FENS_SPARSE = [
+    "8/8/8/4k3/8/8/8/4K3 w - - 0 1",
+    "8/8/8/4k3/8/8/3Q4/4K3 b - - 0 1",
+    "8/5p2/8/4k3/8/2P5/3Q4/4K3 w - - 0 1",
+    "8/5p2/8/4k3/3n4/2P5/3Q4/4K3 b - - 0 1",
+    "8/1p3p2/2r5/4k3/3n4/2P5/1P1Q4/4K1N1 w - - 0 1",
+    "r7/1p3pp1/2r5/p3k3/3n2P1/1PP2N2/1P1Q4/4K2R b - - 0 1",
+    "r2q4/1p1b1pp1/2r5/p3k3/3n2P1/1PP4N/1P1QB3/R3K2R w KQ - 0 1",
+    "r2q1r2/1p1b1ppk/2n1p3/p3P3/3n2P1/1PPB1N2/1P1QBP2/R3K2R b KQ - 0 1",
+]
 
-def test_nnue_loader(path):
-    print("nnue loader:")
-    net = engine.load_network(path)
-    check("loads test net", net.hidden == TEST_NET_H and
-          len(net.ft_rows) == 768 and len(net.out_us) == TEST_NET_H)
-    with open(path, "rb") as f:
-        data = f.read()
+# Evaluations of NN_FENS by the ZNN1 test net (write_test_net defaults) as
+# computed by the engine before output buckets existed: ZNN1 support must
+# not change a single value.
+ZNN1_REGRESSION_EVALS = [16, 18, 22, 27, 20, 13, 13, 29]
+
+
+def check_rejected(label, blob):
     bad_dir = tempfile.mkdtemp(prefix="zimua-nn-")
-    for label, blob in (("bad magic", b"ZNN0" + data[4:]),
-                        ("truncated", data[:-1]),
-                        ("trailing byte", data + b"\0"),
-                        ("wrong H", data[:4] + struct.pack("<i", 17)
-                         + data[8:])):
-        bp = os.path.join(bad_dir, "bad.nnue")
+    bp = os.path.join(bad_dir, "bad.nnue")
+    try:
         with open(bp, "wb") as f:
             f.write(blob)
         try:
@@ -547,14 +577,167 @@ def test_nnue_loader(path):
         except ValueError:
             ok = True
         check("rejects %s" % label, ok)
-    os.remove(os.path.join(bad_dir, "bad.nnue"))
-    os.rmdir(bad_dir)
+    finally:
+        os.remove(bp)
+        os.rmdir(bad_dir)
+
+
+def test_nnue_loader(path, path2):
+    print("nnue loader:")
+    net = engine.load_network(path)
+    check("loads ZNN1 test net as B=1", net.hidden == TEST_NET_H and
+          net.buckets == 1 and len(net.ft_rows) == 768 and
+          len(net.out_us) == TEST_NET_H and len(net.outs) == 1)
+    with open(path, "rb") as f:
+        data = f.read()
+    for label, blob in (("bad magic", b"ZNN0" + data[4:]),
+                        ("truncated", data[:-1]),
+                        ("trailing byte", data + b"\0"),
+                        ("wrong H", data[:4] + struct.pack("<i", 17)
+                         + data[8:]),
+                        ("ZNN1 payload under ZNN2 magic",
+                         b"ZNN2" + data[4:])):
+        check_rejected(label, blob)
+
+    net2 = engine.load_network(path2)
+    check("loads ZNN2 test net (H=%d, B=8)" % TEST_NET_H,
+          net2.hidden == TEST_NET_H and net2.buckets == 8 and
+          len(net2.outs) == 8 and
+          all(len(o[0]) == len(o[1]) == TEST_NET_H for o in net2.outs) and
+          len(set(o[2] for o in net2.outs)) == 8)
+    check("ZNN2 shares FT and bucket 0 with the same-seed ZNN1 net",
+          net2.ft_rows == net.ft_rows and net2.ft_bias == net.ft_bias and
+          net2.outs[0] == net.outs[0])
+    with open(path2, "rb") as f:
+        data2 = f.read()
+    hb = struct.pack("<i", TEST_NET_H)
+    for label, blob in (("ZNN2 truncated", data2[:-1]),
+                        ("ZNN2 trailing byte", data2 + b"\0"),
+                        ("ZNN2 header only", data2[:12]),
+                        ("ZNN2 without bucket count", data2[:8]),
+                        ("ZNN2 B=0", data2[:4] + hb + struct.pack("<i", 0)
+                         + data2[12:]),
+                        ("ZNN2 B=65", data2[:4] + hb + struct.pack("<i", 65)
+                         + data2[12:]),
+                        ("ZNN2 B=-1", data2[:4] + hb
+                         + struct.pack("<i", -1) + data2[12:]),
+                        ("ZNN2 wrong B", data2[:4] + hb
+                         + struct.pack("<i", 7) + data2[12:]),
+                        ("ZNN2 wrong H", data2[:4] + struct.pack("<i", 17)
+                         + data2[8:])):
+        check_rejected(label, blob)
+
+    # ZNN1 nets evaluate exactly as before buckets existed, and a ZNN2 net
+    # whose buckets all repeat the ZNN1 output layer evaluates the same.
+    engine.set_network(net)
+    got = [Position(f).evaluate() for f in NN_FENS]
+    check("ZNN1 evals unchanged (regression values)",
+          got == ZNN1_REGRESSION_EVALS, "got %s" % got)
+    fens = NN_FENS + NN_FENS_SPARSE
+    want = [Position(f).evaluate() for f in fens]
+    hdr_len = 8 + 2 * 769 * TEST_NET_H
+    same_dir = tempfile.mkdtemp(prefix="zimua-nn-")
+    same = os.path.join(same_dir, "same.nnue")
+    try:
+        for nb in (1, 8, 64):
+            with open(same, "wb") as f:
+                f.write(b"ZNN2" + struct.pack("<ii", TEST_NET_H, nb))
+                f.write(data[8:hdr_len] + data[hdr_len:-4] * nb
+                        + data[-4:] * nb)
+            engine.set_network(engine.load_network(same))
+            got = [Position(f).evaluate() for f in fens]
+            check("ZNN2 B=%d with identical buckets == ZNN1" % nb,
+                  got == want, "got %s want %s" % (got, want))
+    finally:
+        os.remove(same)
+        os.rmdir(same_dir)
+    engine.set_network(net)
+
+
+def recount_pieces(pos):
+    return sum(1 for sq in engine.VALID_SQUARES if pos.board[sq])
+
+
+def test_piece_count():
+    """Position.npieces (selects the output bucket) must equal a recount
+    after every make / unmake / null move, whatever the evaluator."""
+    print("piece count (output bucket selector):")
+    bad = []
+    rng = random.Random(31)
+    seen = set()
+    games = 20 if QUICK else 80
+    for g in range(games):
+        pos = Position(rng.choice([START_FEN] + NN_FENS + NN_FENS_SPARSE))
+        if pos.npieces != recount_pieces(pos):
+            bad.append("set_fen " + pos.to_fen())
+            break
+        history = []
+        for ply in range(150):
+            legal = pos.gen_legal()
+            if not legal:
+                break
+            if not pos.in_check() and rng.random() < 0.1:
+                pos.make_null()
+                history.append(None)
+                seen.add("null")
+            else:
+                caps = [x for x in legal if pos.board[(x >> 7) & 127]
+                        or x >> 17 == engine.FLAG_EP]
+                special = [x for x in legal if x >> 14]
+                r = rng.random()
+                m = rng.choice(special if special and r < 0.4 else
+                               caps if caps and r < 0.7 else legal)
+                if (m >> 14) & 7:
+                    seen.add("capture-promo" if pos.board[(m >> 7) & 127]
+                             else "promo")
+                elif pos.board[(m >> 7) & 127]:
+                    seen.add("capture")
+                if m >> 17 == engine.FLAG_EP:
+                    seen.add("ep")
+                if m >> 17 == engine.FLAG_CASTLE:
+                    seen.add("castle")
+                pos.make(m)
+                history.append(m)
+            history.append(pos.npieces)
+            if pos.npieces != recount_pieces(pos):
+                bad.append("make %s" % pos.to_fen())
+                break
+        while history and not bad:
+            history.pop()
+            m = history.pop()
+            if m is None:
+                pos.unmake_null()
+            else:
+                pos.unmake()
+            if pos.npieces != recount_pieces(pos) or \
+                    (history and pos.npieces != history[-1]):
+                bad.append("unmake " + pos.to_fen())
+        if bad:
+            break
+    check("%d random playouts: npieces == recount after make/unmake"
+          % games, not bad, bad[0] if bad else "")
+    check("playouts covered captures, ep, promotions, capture-promotions, "
+          "castling, null moves",
+          seen >= {"capture", "ep", "promo", "capture-promo", "castle",
+                   "null"}, str(sorted(seen)))
+    # A search leaves it untouched.
+    pos = Position(NN_FENS[1])
+    n = pos.npieces
+    Searcher().search(pos, max_depth=3, info=False)
+    check("search restores npieces",
+          pos.npieces == n == recount_pieces(pos))
+    check("bucket formula (B=8: 2->0, 5->0, 6->1, 32->7; clamps)",
+          [engine.nnue_bucket(n, 8) for n in (0, 2, 5, 6, 9, 30, 32, 40)]
+          == [0, 0, 0, 1, 1, 7, 7, 7] and
+          [engine.nnue_bucket(n, 3) for n in (2, 9, 10, 32)]
+          == [0, 1, 2, 2] and engine.nnue_bucket(32, 1) == 0)
 
 
 def test_nnue_incremental(net):
     """Accumulators after every make / unmake / null move must equal a
     from-scratch rebuild; evaluation must match the contract reference."""
-    print("nnue incremental accumulators:")
+    print("nnue incremental accumulators (H=%d, B=%d):"
+          % (net.hidden, net.buckets))
     engine.set_network(net)
     bad = []
 
@@ -619,6 +802,10 @@ def test_nnue_incremental(net):
             if (pos.acc_w, pos.acc_b) != fresh_accs(pos):
                 bad.append(pos.to_fen())
                 break
+            if ply % 7 == 0 and \
+                    pos.evaluate() != reference_nn_eval(net, pos.to_fen()):
+                bad.append("eval " + pos.to_fen())
+                break
         # unwind back to the start, checking each restored state
         while history and not bad:
             history.pop()
@@ -643,6 +830,8 @@ def test_nnue_incremental(net):
     other_path = os.path.join(other_dir, "h8.nnue")
     write_test_net(other_path, hidden=8, seed=7)
     other = engine.load_network(other_path)
+    write_test_net(other_path, hidden=8, seed=8, buckets=8)
+    other_b = engine.load_network(other_path)
     os.remove(other_path)
     os.rmdir(other_dir)
     rng = random.Random(5)
@@ -659,7 +848,7 @@ def test_nnue_incremental(net):
             else:
                 pos.make(rng.choice(legal))
         fen = pos.to_fen()
-        for nn in (None, other, net, None, other):
+        for nn in (None, other, net, other_b, None, other_b, other):
             engine.set_network(nn)
             pos.refresh_nnue()
             if pos.to_fen() != fen:
@@ -683,17 +872,18 @@ def test_nnue_incremental(net):
     check("search restores accumulators", (pos.acc_w, pos.acc_b) == before
           and before == fresh_accs(pos))
 
-    # Integer inference matches the contract, computed independently.
-    mism = [f for f in NN_FENS if Position(f).evaluate()
+    # Integer inference matches the contract (bucket included), computed
+    # independently.
+    mism = [f for f in NN_FENS + NN_FENS_SPARSE if Position(f).evaluate()
             != reference_nn_eval(net, f)]
     check("evaluate() matches contract reference", not mism,
           mism[0] if mism else "")
 
 
 def test_nnue_symmetry(net):
-    print("nnue symmetry:")
+    print("nnue symmetry (H=%d, B=%d):" % (net.hidden, net.buckets))
     engine.set_network(net)
-    fens = list(NN_FENS)
+    fens = list(NN_FENS + NN_FENS_SPARSE)
     rng = random.Random(11)
     for _ in range(4 if QUICK else 20):
         pos = Position()
@@ -709,9 +899,14 @@ def test_nnue_symmetry(net):
           not asym, asym[0] if asym else "")
     nonzero = [Position(f).evaluate() for f in fens]
     check("random test net produces varied evals", len(set(nonzero)) > 3)
+    if net.buckets > 1:
+        used = set(engine.nnue_bucket(Position(f).npieces, net.buckets)
+                   for f in fens)
+        check("positions span output buckets", len(used) >= 6,
+              str(sorted(used)))
 
 
-def test_nnue_uci(net_path):
+def test_nnue_uci(net_path, net2_path):
     print("uci eval options:")
     proc = subprocess.Popen([sys.executable, "main.py"],
                             stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -748,9 +943,9 @@ def test_nnue_uci(net_path):
         send("position fen %s" % NN_FENS[1])
         send("isready")
         lines = read_until("readyok")
-        check("EvalFile loads net",
-              any("info string eval: NNUE" in l and "H=%d" % TEST_NET_H in l
-                  for l in lines), str(lines))
+        check("EvalFile loads net (ZNN1 note has no B=)",
+              any("info string eval: NNUE" in l and
+                  "(H=%d) " % TEST_NET_H in l for l in lines), str(lines))
         send("eval")
         send("isready")
         lines = read_until("readyok")
@@ -765,6 +960,53 @@ def test_nnue_uci(net_path):
         check("search with NNUE -> bestmove",
               any(l.startswith("bestmove") and "0000" not in l
                   for l in lines))
+
+        # Bucketed ZNN2 net: reported with B=, eval matches the reference.
+        send("setoption name EvalFile value %s" % net2_path)
+        send("position fen %s" % NN_FENS_SPARSE[4])
+        send("isready")
+        lines = read_until("readyok")
+        check("EvalFile loads ZNN2 net (H=%d, B=8)" % TEST_NET_H,
+              any("info string eval: NNUE" in l and
+                  "(H=%d, B=8) " % TEST_NET_H in l for l in lines),
+              str(lines))
+        send("eval")
+        send("isready")
+        lines = read_until("readyok")
+        want_nn = reference_nn_eval(engine.load_network(net2_path),
+                                    NN_FENS_SPARSE[4])
+        check("eval prints bucketed NNUE score",
+              any(l == "info string NNUE eval (side to move): %d cp"
+                  % want_nn for l in lines), str(lines))
+        send("go depth 3")
+        lines = read_until("bestmove", timeout=30)
+        check("search with ZNN2 net -> bestmove",
+              any(l.startswith("bestmove") and "0000" not in l
+                  for l in lines))
+        # A corrupt ZNN2 file falls back to the HCE.
+        bad_dir = tempfile.mkdtemp(prefix="zimua-nn-")
+        bad_path = os.path.join(bad_dir, "short.nnue")
+        try:
+            with open(net2_path, "rb") as f:
+                blob = f.read()
+            with open(bad_path, "wb") as f:
+                f.write(blob[:-3])
+            send("setoption name EvalFile value %s" % bad_path)
+            send("isready")
+            lines = read_until("readyok")
+            check("short ZNN2 EvalFile -> HCE fallback",
+                  any("info string eval: HCE" in l and "unusable" in l
+                      for l in lines), str(lines))
+            send("go depth 2")
+            lines = read_until("bestmove", timeout=30)
+            check("search after ZNN2 fallback -> bestmove",
+                  any(l.startswith("bestmove") for l in lines))
+        finally:
+            if os.path.exists(bad_path):
+                os.remove(bad_path)
+            os.rmdir(bad_dir)
+        send("setoption name EvalFile value %s" % net_path)
+        send("position fen %s" % NN_FENS[1])
 
         send("setoption name UseNNUE value false")
         send("isready")
@@ -865,6 +1107,9 @@ def main():
     test_net_path = os.path.join(tmpdir, "test.nnue")
     write_test_net(test_net_path)
     test_net = engine.load_network(test_net_path)
+    test_net2_path = os.path.join(tmpdir, "test-b8.nnue")
+    write_test_net(test_net2_path, buckets=8)
+    test_net2 = engine.load_network(test_net2_path)
     try:
         engine.set_network(None)
         run_rules_and_search("hand-crafted eval", True)
@@ -877,15 +1122,19 @@ def main():
             run_rules_and_search("NNUE random test net (no shipped net)",
                                  False, 100000 if QUICK else None)
         print("=== NNUE ===")
-        test_nnue_loader(test_net_path)
-        test_nnue_incremental(test_net)
-        test_nnue_symmetry(test_net)
+        test_nnue_loader(test_net_path, test_net2_path)
+        engine.set_network(None)
+        test_piece_count()
+        for net in (test_net, test_net2):
+            test_nnue_incremental(net)
+            test_nnue_symmetry(net)
         engine.set_network(default_net)
         test_uci()
-        test_nnue_uci(test_net_path)
+        test_nnue_uci(test_net_path, test_net2_path)
     finally:
         engine.set_network(default_net)
         os.remove(test_net_path)
+        os.remove(test_net2_path)
         os.rmdir(tmpdir)
     dt = time.time() - t0
     print()
