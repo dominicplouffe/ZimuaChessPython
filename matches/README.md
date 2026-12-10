@@ -159,6 +159,32 @@ favoured 128, the 60+1 round-robin 64), so the cheaper H=64 shipped. The
 experimental snapshots 1.8.32/1.8.64/1.8.128 were removed; 1.8.64 became
 1.8.
 
+### v1.9: output buckets (2026-12-09/10)
+
+Net E64: H=64 with 8 material-indexed output buckets (`--buckets 8`,
+ZNN2), same `--cp-scale 0.75 --wdl 0.1`, trained on ~3.1M labelled
+positions (61.8k validation positions at the 2% split; v1.8 used ~1.8M).
+Every bucket had 5–9k validation positions; validation loss was lowest
+near bare kings and the start position and highest in the middlegame
+(18–25 pieces). Baseline: the v1.8 release itself.
+
+| # | Date | Candidate | Baseline | Games | Result (W-L-D) | Elo (95% CI) | LOS | Verdict | Action taken |
+|---|------|-----------|----------|-------|----------------|--------------|-----|---------|--------------|
+| 39 | 2026-12-09 | net E64: H=64, B=8, ~3.1M positions (book seed 1) | 1.8 | 300 | 162-81-57 | +96 (+61..+134) | 100% | GAIN (batch) | confirmation batch |
+| 39b | 2026-12-10 | same, batch 2 (book seed 2) (pooled: 600 games, 294-188-118, **+62, CI +37..+88, LOS 100%**) | 1.8 | 300 | 132-107-61 | +29 (−6..+65) | 95% | pooled GAIN | shipped as **v1.9** |
+
+The gain mixes two changes (buckets and ~70% more data); the 1-bucket
+control on the same data (`--buckets 1`) was not run, so their shares are
+unknown. Expect roughly the CI lower bound (~+37) per the winner's-curse
+lesson.
+
+**Observation (book seed):** in all three confirmed pairs, the book-seed-1
+batch scored higher than the seed-2 batch: B +66 vs −8, C +63 vs +42,
+E64 +96 vs +29. With 132 book lines and 150 pairs, both seeds cover
+nearly the same openings, so each difference is plausibly noise (≈0.8–2.8σ),
+but three in the same direction is worth watching. Pool batches; never
+ship on a seed-1 batch alone.
+
 **Lessons:**
 1. **An eval's scale is part of its interface.** Search margins tuned for
    one eval silently mis-prune with another. Stockfish-labelled scores

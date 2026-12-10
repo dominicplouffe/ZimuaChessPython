@@ -7,9 +7,11 @@ training the neural-network evaluation also needs
 `requirements-nnue.txt` (numpy, PyTorch).
 
 Since v1.8 Zimua evaluates positions with a small neural network (NNUE)
-that it learned from data instead of hand-written tables: **+28 Elo** over
-v1.7 in 600 games at 100 ms/move (CI +2..+55), and about **+190 Elo** over
-the strongest hand-crafted versions in a 60+1 round-robin. See
+that it learned from data instead of hand-written tables. v1.8 measured
+**+28 Elo** over v1.7 in 600 games at 100 ms/move (CI +2..+55) and about
+**+190 Elo** over the strongest hand-crafted versions in a 60+1
+round-robin; v1.9 adds material-indexed output buckets and more training
+data for another **+62 Elo** over v1.8 (600 games, CI +37..+88). See
 [Neural-network evaluation](#neural-network-evaluation-nnue) below.
 
 See [ROADMAP.md](ROADMAP.md) for the current-state assessment and the
@@ -37,9 +39,9 @@ prioritized improvement backlog.
 
 **Evaluation**
 
-- NNUE (default since v1.8): the shipped net `nnue/zimua.nnue` has
-  H=64 and was trained on ~1.8M Stockfish-labelled positions from Zimua's
-  own self-play games. A small quantized network (768 inputs per perspective → shared
+- NNUE (default since v1.8): the shipped net `nnue/zimua.nnue` (v1.9) has
+  H=64 and 8 output buckets, trained on ~3.1M Stockfish-labelled positions
+  from Zimua's own self-play games. A small quantized network (768 inputs per perspective → shared
   feature transformer of width H → CReLU → 1 output, side-to-move
   relative), loaded from `nnue/zimua.nnue` with the standard library only
   (`struct`/`array`, "ZNN1" format, or "ZNN2" with B material-indexed
@@ -156,8 +158,10 @@ What the v1.8 work established (details in
   each other; v1.8 ships H=64 (fastest of the strong ones).
 - **Time control:** the gain is larger at longer time controls (deeper
   search makes a better eval pay off more).
-- `train.py --buckets 8` adds material-indexed output layers (ZNN2
-  format); not yet match-tested.
+- **Output buckets** (`train.py --buckets 8`, ZNN2 format): one output
+  layer per material band, bucket = (pieces - 2) // 4. Together with ~70%
+  more data they gave v1.9 +62 Elo over v1.8 (600 games). Frozen versions
+  before 1.9 cannot read ZNN2 nets.
 
 The frozen releases in `versions/` each carry their own copy of their
 net, so retraining never changes them.
