@@ -337,7 +337,10 @@ mistakes and blunders:
   - *beyond horizon*: Stockfish needs more depth than Zimua searched →
     speed / depth (or accept it).
 - **misjudged** — Zimua's own score for its move was > 1.5 pawns more
-  optimistic than Stockfish's (needs score comments).
+  optimistic than Stockfish's (needs score comments). Zimua's scores are
+  first divided by `--engine-scale` (default 0.75, the scale its nets are
+  trained to and its hand-crafted eval roughly matches), so both are
+  compared on Stockfish's scale; `--engine-scale 1` compares raw.
 - **short think** — the move used < 1/3 of Zimua's median think time in
   that game; mistakes concentrating here point at time management.
 

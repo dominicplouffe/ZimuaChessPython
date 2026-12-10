@@ -107,6 +107,20 @@ def cp_value(cp=None, mate=None):
     return max(-CP_CAP, min(CP_CAP, cp))
 
 
+def engine_cp(score, scale=1.0):
+    """An engine's own (cp, mate) score on Stockfish's centipawn scale.
+
+    Zimua's scores are deliberately smaller than Stockfish's (NNUE nets
+    are trained with --cp-scale 0.75, and the hand-crafted eval is on a
+    similar scale), so comparing them raw overstates the gap. Dividing by
+    the engine's scale puts them on Stockfish's scale; mates are unscaled.
+    """
+    cp, mate = score
+    if mate is not None:
+        return cp_value(cp, mate)
+    return cp_value(cp / scale, None)
+
+
 def neg(score):
     """Flip a (cp, mate) score to the other side's point of view."""
     cp, mate = score
@@ -821,7 +835,8 @@ def _fmt_secs(s):
 # Per-move evaluation
 # ---------------------------------------------------------------------------
 
-def evaluate_moves(moves, evals, thresholds, missing=None):
+def evaluate_moves(moves, evals, thresholds, missing=None,
+                   engine_scale=1.0):
     """Fill in per-move metrics; returns the moves that could be scored.
     Positions needed to extend short PVs are added to `missing`."""
     out = []
@@ -871,7 +886,8 @@ def evaluate_moves(moves, evals, thresholds, missing=None):
             m["_san_of"] = before["best"]
         # engine optimism: its own score for its move vs SF after the move
         if m["eng_score"] is not None:
-            m["gap"] = cp_value(*m["eng_score"]) - cp_value(*after_sc)
+            m["gap"] = engine_cp(m["eng_score"], engine_scale) \
+                - cp_value(*after_sc)
         if m["cls"] in ("mistake", "blunder"):
             if board is None:
                 board = chess.Board(m["fen"])
@@ -997,9 +1013,11 @@ def build_report(games, scored, args, stats):
     players = sorted({m["player"] for m in scored})
     L.append("# Game analysis\n")
     L.append("Inputs: %s  \nStockfish: %s, %s, %d workers  \n"
-             "Games: %d parsed; analysed moves: %d (book moves excluded)"
+             "Games: %d parsed; analysed moves: %d (book moves excluded)  \n"
+             "Engine scores compared at scale %g (own cp / %g)"
              % (", ".join(args.inputs), stats["sf_id"], stats["lim_key"],
-                args.workers, len(games), len(scored)))
+                args.workers, len(games), len(scored), args.engine_scale,
+                args.engine_scale))
     note = ""
     if stats["interrupted"] or stats["unanalysed"]:
         note = ("  \n**Partial results** (interrupted or Stockfish failed): "
@@ -1205,9 +1223,11 @@ DEFINITIONS = """## How to read this
   the longest OPENINGS line that both games of a Round 2k-1/2k pair start
   with (some lines are prefixes of longer ones, so a pair that followed a
   longer line on its own still has those moves counted as book).
-- **misjudged**: Zimua's own score for its move exceeds Stockfish's score
-  after the move by more than 1.5 pawns (optimism) -- an evaluation
-  problem if positional, a search problem if tactical.
+- **misjudged**: Zimua's own score for its move, divided by
+  `--engine-scale` (default 0.75, Zimua's deliberate scale), exceeds
+  Stockfish's score after the move by more than 1.5 pawns (optimism) -- an
+  evaluation problem if positional, a search problem if tactical. Raw
+  comparison (`--engine-scale 1`) inflates the gaps.
 - **short think**: the move used < 1/3 of the player's median think time
   in that game -- errors clustering here point at time management.
 """
@@ -1309,6 +1329,13 @@ def main(argv=None):
     ap.add_argument("--report", default=None, help="write markdown report")
     ap.add_argument("--csv", default=None, help="write one row per move")
     ap.add_argument("--epd", default=None, help="write worst positions")
+    ap.add_argument("--engine-scale", type=float, default=0.75,
+                    help="the analysed engines' centipawn scale relative to "
+                         "Stockfish's: their own scores are divided by it "
+                         "before the optimism/misjudged comparison "
+                         "(default 0.75: Zimua's nets are trained with "
+                         "--cp-scale 0.75 and its hand-crafted eval is on a "
+                         "similar scale; 1 = compare raw)")
     ap.add_argument("--top", type=int, default=50,
                     help="number of worst moves listed (default 50)")
     ap.add_argument("--cache", default=None,
@@ -1321,6 +1348,8 @@ def main(argv=None):
 
     if args.depth is None and args.nodes is None:
         args.depth = 14
+    if not args.engine_scale > 0:
+        ap.error("--engine-scale must be positive")
     try:
         thresholds = tuple(float(x) for x in args.thresholds.split(","))
         assert len(thresholds) == 3 and thresholds[0] <= thresholds[1] \
@@ -1390,7 +1419,7 @@ def main(argv=None):
         if interrupted:
             break
         missing = {}
-        evaluate_moves(moves, evals, thresholds, missing)
+        evaluate_moves(moves, evals, thresholds, missing, args.engine_scale)
         missing = {k: f for k, f in missing.items() if k not in evals}
         evals.update(cache.get_many(missing.keys(), lim_key, sf_id))
         missing = {k: f for k, f in missing.items() if k not in evals}
@@ -1405,7 +1434,8 @@ def main(argv=None):
     cache.close()
 
     print("scoring %d moves" % len(moves), file=sys.stderr, flush=True)
-    scored = evaluate_moves(moves, evals, thresholds)
+    scored = evaluate_moves(moves, evals, thresholds,
+                            engine_scale=args.engine_scale)
     stats = {"sf_id": sf_id, "lim_key": lim_key, "analysed": done,
              "secs": secs, "cached": len(fens) - len(todo),
              "interrupted": interrupted,
