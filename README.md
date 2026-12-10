@@ -271,6 +271,76 @@ Then open **http://127.0.0.1:8080** — a broadcast-style viewer
 Rough duration math: 6 engines × 10 iterations = 300 games; at 10+0.1
 that's ~3–5 hours. 50 iterations at 60+0.6 is multi-day.
 
+## Game analysis (analyze_games.py)
+
+Elo says *how much* stronger a version is; `analyze_games.py` says *where*
+Zimua loses points and *why*, so the next change can target the right
+thing (network/data, search/pruning, or time management). It replays the
+games with Stockfish and scores every Zimua move:
+
+```sh
+.venv/bin/python analyze_games.py tournaments/night1/all.pgn \
+    --report night1.md --csv night1-moves.csv --epd night1-worst.epd
+.venv/bin/python analyze_games.py matches/34-v17-capstone.pgn --depth 12
+.venv/bin/python analyze_games.py tournaments/night1/games/ \
+    --players 'Zimua 1\.8' --stockfish /usr/bin/stockfish --nodes 200000
+```
+
+It reads tournament PGNs (with their `{+0.32/14 1.25s}` comments and
+`book` mark), match.py PGNs (bare moves; the opening-book prefix is
+recognised from match.py's `OPENINGS` as the longest line both games of
+a Round 2k−1/2k pair start with, or pass `--skip-plies N`) and GUI PGNs. `--players REGEX` picks whose moves are judged (default: names
+containing "Zimua"). Each unique position is searched once by
+single-threaded Stockfish (`--depth 14` by default, `--workers` = CPU
+count) and cached in `analysis-cache.sqlite` next to the first input
+(`--cache`; `analysis-cache.sqlite*` is git-ignored), so re-runs skip
+Stockfish entirely (only the games are replayed: seconds for a few hundred
+games, ~40 s for 1200 games) and Ctrl+C or a crashed Stockfish loses
+nothing; just rerun to resume. A run with missing positions says
+**Partial results** in the report. About 30–35 positions/s at depth 14 on 4 cores.
+
+The report (`--report`, markdown; a summary table goes to stdout) shows per
+player: accuracy and ACPL, the best-move rate, inaccuracies / mistakes /
+blunders per 100 moves, broken down **by phase** (opening = first 20 plies
+after book, endgame = ≤ 12 men or queenless ≤ 14) and **by NNUE output
+bucket** ((men − 2) // 4); then a cross-player comparison and the worst N
+moves with FEN, Stockfish's move and the cause. `--csv` has one row per
+move for your own slicing; `--epd` writes the worst positions with `bm`
+(Stockfish's move) — usable as a test suite or as extra training
+positions.
+
+A move's **loss** is the drop in win probability (lichess curve, from the
+mover's side) between Stockfish's best move and the move played;
+inaccuracy / mistake / blunder start at 5 / 10 / 15 points (lichess'
+thresholds; `--thresholds` to change). How to read the **causes** of
+mistakes and blunders:
+
+- **positional** — no material changes hands in Stockfish's line: Zimua
+  simply evaluated the position wrongly → network / training data. Check
+  which phase and NNUE bucket they cluster in.
+- **tactical** — Stockfish's best line ends ≥ 2 points of material (or a
+  mate) ahead of its line after the played move (8–12 plies; PVs that
+  Stockfish cut short are continued from their end position): *drops
+  material* if the played line also ends ≥ 2 below the material before
+  the move, else *misses material*; *allows mate* / *misses mate*.
+  Material that is lost whatever the mover does does not count. The
+  detection depth is the deeper of: where Stockfish sees the refutation
+  of the played move, and where it finds the better move.
+  - *within own depth*: Stockfish sees it at a depth no deeper than
+    Zimua's own search reached → Zimua had the depth but pruned or
+    reduced the critical line, or its quiescence/leaf eval failed → search
+    and pruning.
+  - *beyond horizon*: Stockfish needs more depth than Zimua searched →
+    speed / depth (or accept it).
+- **misjudged** — Zimua's own score for its move was > 1.5 pawns more
+  optimistic than Stockfish's (needs score comments).
+- **short think** — the move used < 1/3 of Zimua's median think time in
+  that game; mistakes concentrating here point at time management.
+
+Causes that need the engine's own score, depth or time are only reported
+for PGNs with move comments (tournament.py, cutechess, BanksiaGUI);
+match.py PGNs give the Stockfish-side analysis only.
+
 ## Tests
 
 ```sh
