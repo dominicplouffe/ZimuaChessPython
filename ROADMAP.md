@@ -15,7 +15,7 @@ and keep only what actually wins games.
 | Board | 0x88 mailbox, incremental Zobrist hashing, incremental eval/phase |
 | Rules | Complete: castling, en passant (incl. pin edge cases), promotions, fifty-move, threefold repetition, stalemate, insufficient material — perft-verified against published counts and cross-validated move-by-move against python-chess |
 | Search | Iterative deepening, negamax + alpha-beta, PVS, quiescence with delta pruning, transposition table, null-move pruning (R=3 static), LMR, check extension, killer + history ordering, MVV-LVA, mate-distance pruning, correct mate scores |
-| Eval | Since v1.8: NNUE (768→64→1, incrementally updated accumulators, Stockfish-labelled self-play data; see X5). Fallback: material + tapered PeSTO piece-square tables + passed pawns (incrementally maintained), tempo bonus |
+| Eval | NNUE since v1.8; v1.9: 768→64→1 with 8 material-indexed output buckets (ZNN2), incrementally updated accumulators, Stockfish-labelled self-play data (see X5, N1). Fallback: material + tapered PeSTO piece-square tables + passed pawns (incrementally maintained), tempo bonus |
 | Draw handling | Repetition, fifty-move (with checkmate-on-100th-ply exception), insufficient material — inside the search |
 | Protocol | UCI: `uci`, `isready`, `setoption`, `ucinewgame`, `position`, `go` (movetime / wtime / btime / winc / binc / movestogo / depth / nodes / infinite), `stop`, `quit`; search on a thread so `stop` is instant; `ThinkTime` and `MoveOverhead` options; debug commands `d`, `perft`, `eval` |
 | Time management | movetime, fixed ThinkTime, clock budget `remaining/30 + 0.75·inc` capped at half the clock, don't-start-what-you-can't-finish iteration guard |
@@ -213,11 +213,12 @@ other; (3) the gain grows with time control.
 
 ---
 
-## 3. Status board (updated 2026-07-11 after the overnight session; X5 row 2026-12-09)
+## 3. Status board (updated 2026-07-11 after the overnight session; X5/N1 rows 2026-12-10)
 
 | ID | Item | Outcome |
 |----|------|---------|
 | X5 | NNUE evaluation | ✅ v1.8: H=64 net, +28 Elo (600 games, CI +2..+55) at 100 ms; ~+190 vs v1.7 in a 60+1 round-robin (all net sizes +145–190) |
+| N1 | NNUE output buckets (+ more data) | ✅ v1.9: B=8, ~3.1M positions, +62 Elo vs v1.8 (600 games, CI +37..+88); buckets vs data share not separated |
 | X1 | PyPy | ✅ +269 Elo measured; default via wrappers |
 | E1 | Passed pawns | ✅ +72 Elo, shipped v1.1 |
 | E2 | King safety | ❌ shield shipped v1.2 (+30), removed in v1.6 — removal direction confirmed twice but the "+104" magnitude was twin-match amplification (see matches/README.md); true effect likely modest. Zone-attack v1 was −151. King safety fully open |
@@ -265,8 +266,8 @@ bench and a self-vs-self noise floor before spending a match on them.
 
 | Item | Notes |
 |------|-------|
-| **N1 NNUE output buckets** | Implemented (`train.py --buckets 8`, ZNN2), not yet match-tested; compare 8 vs 1 bucket at the same H on the same data |
-| **N2 More / better NNUE data** | Label all ~3.7M unique gen1 positions (3.97M recorded; v1.8 used ~1.8M), then a second self-play generation with the v1.8 net |
+| ~~N1 NNUE output buckets~~ | Done: shipped in v1.9 (+62 vs v1.8). Open question: how much came from buckets vs data — a `--buckets 1` control on the same data would tell |
+| **N2 More / better NNUE data** | Partly done: v1.9 used ~3.1M of the ~3.7M unique gen1 positions; label the rest, then a second self-play generation with the v1.9 net (`datagen.py --eval nnue/zimua.nnue`), possibly deeper labels |
 | **N3 Retune search margins for the net** | Futility, delta-pruning and aspiration margins were tuned for the HCE; SPSA-style tuning of all of them plus the net scale |
 | **T1 Texel tuning on the matches/ archive** | Highest expected value in the dossier: fit PSTs/passers/values by logistic regression on own games (+ Stockfish-labeled positions), zero runtime cost. The `--nodes` match mode (T4) exists to validate the result cheaply |
 | U1 MultiPV | Analysis usability; no strength claim, no per-node cost |

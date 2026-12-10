@@ -6,5 +6,6 @@
     {"name": "Zimua 1.4", "cmd": "./versions/zimua-1.4.sh"},
     {"name": "Zimua 1.6", "cmd": "./versions/zimua-1.6.sh"},
     {"name": "Zimua 1.7", "cmd": "./versions/zimua-1.7.sh"},
-    {"name": "Zimua 1.8", "cmd": "./versions/zimua-1.8.sh"}
+    {"name": "Zimua 1.8", "cmd": "./versions/zimua-1.8.sh"},
+    {"name": "Zimua 1.9", "cmd": "./versions/zimua-1.9.sh"}
 ]
