@@ -1,0 +1,10 @@
+[Event "?"]
+[Site "?"]
+[Date "????.??.??"]
+[Round "1"]
+[White "Zimua 1.8-dev"]
+[Black "Zimua 1.7"]
+[Result "0-1"]
+
+1. d4 d5 2. c4 c6 3. Nf3 Nf6 4. cxd5 cxd5 5. Nc3 Nc6 6. Be3 Be6 7. Ng5 Bf5 8. Rc1 e5 9. dxe5 Nxe5 10. Bf4 Ng6 11. Bg3 Be7 12. Qa4+ Bd7 13. Qc2 O-O 14. e4 d4 15. Nb1 h6 16. Nf3 Rc8 17. Bc7 Bb4+ 18. Nbd2 Qe7 19. Nxd4 Nxe4 20. Rd1 Nxd2+ 21. Be2 Ne4+ 22. Kf1 Bc5 23. Bf3 Nxf2 24. Qxf2 Rxc7 25. Qg3 Bxd4 26. Rxd4 Rc2 27. Re4 Qf6 28. a4 Rxb2 29. Kg1 Bc6 30. Re1 Qd4+ 31. Kf1 Bxa4 32. h3 Nf4 33. Be2 Bc6 34. Rh2 Rd2 0-1
+
