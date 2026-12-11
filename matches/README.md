@@ -185,6 +185,44 @@ nearly the same openings, so each difference is plausibly noise (≈0.8–2.8σ)
 but three in the same direction is worth watching. Pool batches; never
 ship on a seed-1 batch alone.
 
+### v1.10: second-generation data (2026-12-10/11)
+
+Game analysis of v1.9 (`analyze_games.py`, 60 tournament games,
+Stockfish depth 14) found 84% of its mistakes and blunders positional,
+concentrated in middlegame buckets 4-6, with no short-think errors —
+pointing at the evaluation, not search or time. Three responses were
+tried, each a 300-game match against the v1.9 release (candidates all
+report "Zimua 2.0-dev" in the PGNs; the dev tip was renamed 1.10-dev
+afterwards):
+
+- **F128:** H=128, B=8 on the v1.9 data — more capacity.
+- **K4:** H=64, B=8, `--king-buckets 4` (king-relative inputs, ZNN3),
+  warm-started from v1.9 (`--init-from`), trained on gen1 + gen2.
+- **G64:** H=64, B=8, no king buckets, warm-started from v1.9, trained on
+  gen1 + gen2 — the control for K4.
+
+gen2 = self-play positions from the v1.9 net (`datagen.py --eval`),
+Stockfish-labelled. K4 and G64 were also the first nets trained with the
+feature transformer fake-quantized (float-vs-integer error ≤ ~1 cp, was
+up to ~20 cp after fine-tuning), and the candidate's dev-tip code runs
+~20% faster than frozen v1.9 at the start position (same search, same
+node counts) — part of every gain below.
+
+| # | Date | Candidate | Baseline | Games | Result (W-L-D) | Elo (95% CI) | LOS | Verdict | Action taken |
+|---|------|-----------|----------|-------|----------------|--------------|-----|---------|--------------|
+| 40 | 2026-12-10 | F128: H=128, B=8, v1.9 data | 1.9 | 300 | 103-129-68 | −30 (−65..+4) | 4% | inconclusive, leaning loss | dropped (width again not the lever) |
+| 41 | 2026-12-11 | K4: H=64, B=8, KB=4, gen1+gen2 (book seed 1) | 1.9 | 300 | 155-83-62 | +85 (+50..+122) | 100% | GAIN (batch) | superseded by G64; not confirmed |
+| 42 | 2026-12-11 | G64: H=64, B=8, gen1+gen2 (book seed 1) | 1.9 | 300 | 168-61-71 | +130 (+95..+167) | 100% | GAIN (batch) | confirmation batch |
+| 42b | 2026-12-11 | G64, batch 2 (book seed 2) (pooled: 600 games, 332-141-127, **+115, CI +89..+141, LOS 100%**) | 1.9 | 300 | 164-80-56 | +100 (+64..+138) | 100% | pooled GAIN | shipped as **v1.10** |
+
+**Reading:** on identical openings G64 beat K4 by ~45 Elo (≈1.7σ):
+with a few million positions, 4 king buckets cost more (≈10–20% speed,
+data split four ways) than they gave. The gain came from what K4 and G64
+share — mainly the gen2 data from the current net's own games. The two
+G64 batches agreed (book seed 2 did not fall away this time). King
+buckets are kept in the code and parked until the dataset is several
+times larger.
+
 **Lessons:**
 1. **An eval's scale is part of its interface.** Search margins tuned for
    one eval silently mis-prune with another. Stockfish-labelled scores
@@ -200,6 +238,9 @@ ship on a seed-1 batch alone.
    was scale. Over-aggressive pruning costs less in a node-limited match.
 4. **Confirm big batch results** — #37 (+66) pooled to +28.
 5. **Gains grow with time control**: +28–53 at 100 ms, ~+145–190 at 60+1.
+6. **Data from the current net's own games beat more capacity and new
+   inputs** (v1.10: +115 vs F128 −30 and K4 +85). Analyse games first
+   (`analyze_games.py`), then fix what they show.
 
 ## Decision rules
 

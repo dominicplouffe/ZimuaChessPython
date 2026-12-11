@@ -11,7 +11,9 @@ that it learned from data instead of hand-written tables. v1.8 measured
 **+28 Elo** over v1.7 in 600 games at 100 ms/move (CI +2..+55) and about
 **+190 Elo** over the strongest hand-crafted versions in a 60+1
 round-robin; v1.9 adds material-indexed output buckets and more training
-data for another **+62 Elo** over v1.8 (600 games, CI +37..+88). See
+data for another **+62 Elo** over v1.8 (600 games, CI +37..+88), and
+v1.10, trained on a second generation of positions from v1.9's own
+games, **+115 Elo** over v1.9 (600 games, CI +89..+141). See
 [Neural-network evaluation](#neural-network-evaluation-nnue) below.
 
 See [ROADMAP.md](ROADMAP.md) for the current-state assessment and the
@@ -39,9 +41,10 @@ prioritized improvement backlog.
 
 **Evaluation**
 
-- NNUE (default since v1.8): the shipped net `nnue/zimua.nnue` (v1.9) has
-  H=64 and 8 output buckets, trained on ~3.1M Stockfish-labelled positions
-  from Zimua's own self-play games. A small quantized network (768 inputs per perspective → shared
+- NNUE (default since v1.8): the shipped net `nnue/zimua.nnue` (v1.10) has
+  H=64 and 8 output buckets, trained on two generations of
+  Stockfish-labelled positions from Zimua's own self-play games (gen1
+  from hand-crafted-eval play, gen2 from the v1.9 net). A small quantized network (768 inputs per perspective → shared
   feature transformer of width H → CReLU → 1 output, side-to-move
   relative), loaded from `nnue/zimua.nnue` with the standard library only
   (`struct`/`array`, "ZNN1" format, "ZNN2" with B material-indexed
