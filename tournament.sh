@@ -63,6 +63,12 @@ for i, e in enumerate(engines, 1):
     if e["name"] in names:
         problems.append("entry %d: duplicate name %r" % (i, e["name"]))
     names.add(e["name"])
+    opts = e.get("options", {})
+    if not isinstance(opts, dict) or not all(
+            isinstance(k, str) and isinstance(v, (str, int, float, bool))
+            for k, v in opts.items()):
+        problems.append("entry %d (%s): \"options\" must be an object of "
+                        "name: value pairs" % (i, e["name"]))
     prog = shlex.split(e["cmd"])[0]
     if os.sep in prog and not os.access(prog, os.X_OK):
         problems.append("entry %d (%s): %s not found or not executable"

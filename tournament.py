@@ -70,9 +70,11 @@ STATE = {
 # ---------------------------------------------------------------------------
 
 class Engine:
-    def __init__(self, name, cmd):
+    def __init__(self, name, cmd, options=None):
         self.name = name
         self.cmd = cmd if isinstance(cmd, list) else shlex.split(cmd)
+        # UCI options sent after the handshake, e.g. {"UCI_Elo": 2000}
+        self.options = dict(options or {})
         self.proc = None
         self.lines = None
         self.last_score = None  # cp, side-to-move perspective
@@ -93,7 +95,31 @@ class Engine:
         threading.Thread(target=reader, args=(self.proc.stdout, self.lines),
                          daemon=True).start()
         self.send("uci")
-        self.wait_for("uciok", 20)
+        advertised = {}
+        deadline = time.time() + 20
+        while True:
+            try:
+                line = self.lines.get(timeout=max(0.0, deadline - time.time()))
+            except queue.Empty:
+                raise RuntimeError("%s: timeout waiting for uciok" % self.name)
+            if line is None:
+                raise RuntimeError("%s: engine died" % self.name)
+            if line.startswith("uciok"):
+                break
+            if line.startswith("option name "):
+                rest = line[len("option name "):]
+                opt = rest.split(" type ")[0].strip()
+                advertised[opt.lower()] = opt
+        for key, value in self.options.items():
+            # UCI option names are case-insensitive; refuse unknown ones so
+            # a typo cannot silently leave an engine at full strength.
+            real = advertised.get(str(key).lower())
+            if real is None:
+                raise RuntimeError("%s: engine has no UCI option %r"
+                                   % (self.name, key))
+            if isinstance(value, bool):
+                value = "true" if value else "false"
+            self.send("setoption name %s value %s" % (real, value))
         self.send("isready")
         self.wait_for("readyok", 20)
 
@@ -591,8 +617,21 @@ def worker(cfg, out_dir, games):
     engines = {}
     try:
         for e in cfg["engines"]:
-            eng = Engine(e["name"], e["cmd"])
-            eng.start()
+            eng = Engine(e["name"], e["cmd"], e.get("options"))
+            try:
+                eng.start()
+            except (OSError, RuntimeError) as exc:
+                # A start-up failure (bad command, unknown UCI option, ...)
+                # would otherwise leave the web server running with no
+                # games: report it and stop the whole process.
+                msg = str(exc)
+                if not msg.startswith(e["name"]):
+                    msg = "%s: %s" % (e["name"], msg)
+                print("error: cannot start engine %s" % msg, flush=True)
+                eng.quit()
+                for other in engines.values():
+                    other.quit()
+                os._exit(1)
             engines[e["name"]] = eng
         done_ids = {g["id"] for g in games}
         for gid, (wi, bi, opening) in enumerate(schedule):

@@ -250,7 +250,14 @@ Then open **http://127.0.0.1:8080** — a broadcast-style viewer
   coordinates can be changed in settings (⚙).
 
 - Engines come from `engines.json` (`[{"name": ..., "cmd": ...}, ...]`) —
-  add any third-party UCI engine by its command.
+  add any third-party UCI engine by its command. An optional `"options"`
+  object sets UCI options after the handshake, e.g. a strength-limited
+  Stockfish as a rating yardstick:
+  `{"name": "Stockfish 2000", "cmd": "/usr/bin/stockfish", "options":
+  {"UCI_LimitStrength": true, "UCI_Elo": 2000}}`. Option names are checked
+  against what the engine advertises (a typo stops the tournament instead
+  of silently playing at full strength). Use `--engines FILE` to keep such
+  lists separate from the default `engines.json`.
 - `--iterations N` = N color-swapped pairs per opponent (10 → 20 games
   against each engine).
 - Real clock time control: `--base-time` seconds + `--increment` seconds
