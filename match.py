@@ -364,7 +364,16 @@ def elo_stats(results):
 def newest_version(root_versions="versions"):
     import glob
     import os
-    files = sorted(glob.glob(os.path.join(root_versions, "zimua-*.py")))
+    import re
+    files = glob.glob(os.path.join(root_versions, "zimua-*.py"))
+
+    def version_key(path):
+        # zimua-1.10.py must sort after zimua-1.9.py: compare the numeric
+        # parts as numbers, not as text ("1.2-e1" -> (1, 2, 'e', 1)).
+        ver = os.path.basename(path)[len("zimua-"):-len(".py")]
+        return [(0, int(t), "") if t.isdigit() else (1, 0, t)
+                for t in re.findall(r"\d+|[A-Za-z]+", ver)]
+    files.sort(key=version_key)
     return files[-1] if files else None
 
 
