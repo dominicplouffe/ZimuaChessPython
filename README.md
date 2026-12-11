@@ -44,8 +44,10 @@ prioritized improvement backlog.
   from Zimua's own self-play games. A small quantized network (768 inputs per perspective → shared
   feature transformer of width H → CReLU → 1 output, side-to-move
   relative), loaded from `nnue/zimua.nnue` with the standard library only
-  (`struct`/`array`, "ZNN1" format, or "ZNN2" with B material-indexed
-  output buckets: bucket = (pieces on board - 2) // 4). Two accumulators
+  (`struct`/`array`, "ZNN1" format, "ZNN2" with B material-indexed
+  output buckets: bucket = (pieces on board - 2) // 4, or "ZNN3", which
+  adds HalfKA-style king buckets with left-right mirroring, see
+  `nnue/README.md`). Two accumulators
   per position are updated incrementally in make/unmake; trained with
   `nnue/train.py` on self-play data from `nnue/datagen.py`
 - Fallback hand-crafted eval (used when no net is found or `UseNNUE` is

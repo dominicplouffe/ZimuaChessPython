@@ -139,6 +139,9 @@ def main():
         shape = "H=%d" % net.hidden
         if getattr(net, "buckets", 1) > 1:
             shape += ", B=%d" % net.buckets
+        if getattr(net, "format", 1) == 3:
+            shape += ", KB=%d%s" % (net.king_buckets,
+                                    ", mirror" if net.mirror else "")
         print("network        -> %s (from %s, %s)"
               % (os.path.relpath(net_dst, root), net_src, shape))
     else:

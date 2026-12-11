@@ -272,7 +272,7 @@ for _ptype in range(1, 7):
 # ---------------------------------------------------------------------------
 # NNUE evaluation (efficiently updatable neural network)
 #
-# Network (the "ZNN1"/"ZNN2" contract shared with nnue/train.py):
+# Network (the "ZNN1"/"ZNN2"/"ZNN3" contract shared with nnue/train.py):
 #   768 binary inputs per perspective -> shared feature transformer (H)
 #   -> [CReLU(us) ++ CReLU(them)] (2H) -> 1 output, side-to-move relative.
 #   ZNN2 nets have B output buckets (B separate 2H->1 output layers); the
@@ -282,6 +282,11 @@ for _ptype in range(1, 7):
 #   rel_color = 0 for white pieces; black perspective: rel_color = 0 for
 #   black pieces and the square is flipped vertically (sq64 ^ 56).
 #   pt: pawn=0 .. king=5; sq64 = rank*8 + file (a1 = 0).
+#   ZNN3 nets add king buckets (HalfKA-style): for perspective p, ksq = p's
+#   own king square in p's relative coordinates; m = mirror and
+#   (ksq & 7) >= 4; x = 7 if m else 0; kb = king_bucket_table[ksq ^ x];
+#   feature = kb*768 + (rel_color*6 + pt)*64 + (sq_rel ^ x).  ZNN1/ZNN2
+#   are KB = 1, mirror = 0.
 #
 # Quantized integer inference:  acc = ft_bias_q + sum(ft_weight_q rows),
 #   s = sum(clamp(acc, 0, QA) * out_w) over us then them + out_bias_q,
@@ -293,11 +298,18 @@ for _ptype in range(1, 7):
 #   ZNN2: b"ZNN2", int32 H, int32 B, int16[768*H] ft weights, int16[H] ft
 #         bias, int16[B*2H] out weights (bucket b at [b*2H, (b+1)*2H), us
 #         then them), int32[B] out biases.
+#   ZNN3: b"ZNN3", int32 H, int32 B, int32 KB, uint8 mirror,
+#         uint8[64] king_bucket_table, int16[KB*768*H] ft weights, then
+#         as ZNN2 (ft bias, B*2H out weights, int32[B] out biases).
 #
 # Each Position keeps two accumulators (acc_w, acc_b: lists of H ints),
 # updated incrementally by make(); every update builds NEW lists so the old
 # ones can sit in the undo tuple and be restored by unmake() for free.  It
 # also keeps the piece count (npieces) used to pick the output bucket.
+# For ZNN3 nets each perspective also has a current row table (nn_w /
+# nn_b, chosen by its king's square); a king move that changes it rebuilds
+# that perspective's accumulator from scratch (lazily: the accumulator is
+# None until the position is evaluated or a move is made from it).
 # ---------------------------------------------------------------------------
 
 NNUE_MAGIC = b"ZNN1"
@@ -349,83 +361,173 @@ def nnue_bucket(npieces, buckets):
     return 0 if b < 0 else (b if b < buckets else buckets - 1)
 
 
-class Network:
-    """Quantized ZNN1/ZNN2 network plus per-(piece, 0x88 square) row
-    tables.  `outs[b]` = (out_us, out_them, out_bias) of bucket b."""
+def nnue_king_state(ksq, mirror, table):
+    """(king bucket, mirrored?) of a perspective whose own king stands on
+    `ksq` (0..63, already in that perspective's relative coordinates:
+    sq64 for White, sq64 ^ 56 for Black)."""
+    m = 1 if mirror and (ksq & 7) >= 4 else 0
+    return table[ksq ^ (7 if m else 0)], m
 
-    def __init__(self, path, hidden, ft_rows, ft_bias, outs):
+
+class Network:
+    """Quantized ZNN1/ZNN2/ZNN3 network plus per-(piece, 0x88 square) row
+    tables.  `outs[b]` = (out_us, out_them, out_bias) of bucket b.
+
+    ZNN3 nets add king buckets: the feature transformer has KB*768 rows and
+    each perspective uses the 768-row block of its own king's bucket, with
+    the board mirrored left-right (files a<->h) when `mirror` is set and
+    that king stands on files e-h.  ZNN1/ZNN2 nets are KB = 1, no mirror."""
+
+    def __init__(self, path, hidden, ft_rows, ft_bias, outs,
+                 king_buckets=1, mirror=0, kb_table=None, fmt=None):
         self.path = path
         self.hidden = hidden
         self.buckets = len(outs)
-        self.ft_rows = ft_rows      # 768 lists of H ints
+        self.king_buckets = king_buckets
+        self.mirror = mirror
+        self.kb_table = tuple(kb_table) if kb_table is not None \
+            else (0,) * 64
+        # File format number (1, 2 or 3); only used for reporting.
+        self.format = fmt if fmt is not None else \
+            (3 if king_buckets > 1 or mirror else
+             2 if self.buckets > 1 else 1)
+        self.ft_rows = ft_rows      # KB*768 lists of H ints
         self.ft_bias = ft_bias      # H ints
         self.outs = outs            # B tuples (H ints, H ints, int)
         # Bucket 0 (the only one of a ZNN1 net), kept for convenience.
         self.out_us, self.out_them, self.out_bias = outs[0]
-        # rows_w[piece][sq] / rows_b[piece][sq]: the feature-transformer row
-        # of that piece on that 0x88 square, white / black perspective.
-        # (Shared references to ft_rows, not copies.)
-        self.rows_w = [[None] * 128 for _ in range(16)]
-        self.rows_b = [[None] * 128 for _ in range(16)]
-        for piece in PIECE_CHARS:
-            color = piece >> 3
-            pt = (piece & 7) - 1
-            for sq in VALID_SQUARES:
-                s64 = SQ64[sq]
-                self.rows_w[piece][sq] = \
-                    ft_rows[(color * 6 + pt) * 64 + s64]
-                self.rows_b[piece][sq] = \
-                    ft_rows[((color ^ 1) * 6 + pt) * 64 + (s64 ^ 56)]
+        # A row table maps [piece][0x88 square] to the feature-transformer
+        # row of that piece on that square for one perspective in one king
+        # state (king bucket, mirrored?).  Shared references to ft_rows,
+        # not copies.  rows_w / rows_b: White / Black perspective tables of
+        # the king state (0, unmirrored) -- the only ones of a KB=1 net.
+        self.rows_w = self.row_table(WHITE, 0, 0)
+        self.rows_b = self.row_table(BLACK, 0, 0)
+        # King-bucketed nets: ktab[c][king 0x88 square] = row table of
+        # perspective c when its own king stands there.  Squares sharing a
+        # king state share the same table object, so make() detects a
+        # state change with an identity test.  None for KB=1 nets (the
+        # fast path never looks at the king).
+        if king_buckets > 1 or mirror:
+            cache = {(WHITE, 0, 0): self.rows_w, (BLACK, 0, 0): self.rows_b}
+            ktab = ([None] * 128, [None] * 128)
+            for c in (WHITE, BLACK):
+                for sq in VALID_SQUARES:
+                    ksq = SQ64[sq] ^ (0 if c == WHITE else 56)
+                    kb, m = nnue_king_state(ksq, mirror, self.kb_table)
+                    key = (c, kb, m)
+                    if key not in cache:
+                        cache[key] = self.row_table(c, kb, m)
+                    ktab[c][sq] = cache[key]
+            self.ktab = ktab
+        else:
+            self.ktab = None
         # Bundle used by Position.evaluate(): the (out_us, out_them,
         # out_bias) tuple to use, indexed directly by the piece count
         # (0..64, so even odd FENs index safely).
         self.out = tuple(outs[nnue_bucket(n, self.buckets)]
                          for n in range(65))
 
+    def row_table(self, persp, kb, m):
+        """[16][128] row table of perspective `persp` (WHITE/BLACK) in king
+        state (bucket kb, mirrored m)."""
+        ft_rows = self.ft_rows
+        flip = (0 if persp == WHITE else 56) ^ (7 if m else 0)
+        base = kb * 768
+        rows = [[None] * 128 for _ in range(16)]
+        for piece in PIECE_CHARS:
+            rel = (piece >> 3) ^ persp
+            pt = (piece & 7) - 1
+            for sq in VALID_SQUARES:
+                rows[piece][sq] = \
+                    ft_rows[base + (rel * 6 + pt) * 64 + (SQ64[sq] ^ flip)]
+        return rows
+
+    def rows_for(self, persp, king_sq):
+        """Row table of perspective `persp` with its king on 0x88 square
+        `king_sq`."""
+        if self.ktab is None:
+            return self.rows_w if persp == WHITE else self.rows_b
+        return self.ktab[persp][king_sq]
+
+
+NNUE_MAGIC3 = b"ZNN3"
+NNUE_MAX_KING_BUCKETS = 64
+ZNN3_HEADER = 4 + 4 + 4 + 4 + 1 + 64    # 81 bytes
+
 
 def load_network(path):
-    """Read a ZNN1 or ZNN2 file with the standard library only.  Raises
-    ValueError on a malformed file and OSError if it cannot be read."""
+    """Read a ZNN1, ZNN2 or ZNN3 file with the standard library only.
+    Raises ValueError on a malformed file and OSError if it cannot be
+    read."""
     with open(path, "rb") as f:
         data = f.read()
     magic = data[:4]
-    if len(data) < 8 or magic not in (NNUE_MAGIC, NNUE_MAGIC2):
-        raise ValueError("not a ZNN1/ZNN2 network (bad magic)")
+    if len(data) < 8 or magic not in (NNUE_MAGIC, NNUE_MAGIC2, NNUE_MAGIC3):
+        raise ValueError("not a ZNN1/ZNN2/ZNN3 network (bad magic)")
     hidden = struct.unpack_from("<i", data, 4)[0]
     if not 1 <= hidden <= 4096:
         raise ValueError("bad hidden size %d" % hidden)
+    kbuckets, mirror, table = 1, 0, None
     if magic == NNUE_MAGIC:
         buckets = 1
         start = 8
-    else:
+        fmt = 1
+    elif magic == NNUE_MAGIC2:
         if len(data) < 12:
             raise ValueError("truncated ZNN2 header")
         buckets = struct.unpack_from("<i", data, 8)[0]
         if not 1 <= buckets <= NNUE_MAX_BUCKETS:
             raise ValueError("bad bucket count %d" % buckets)
         start = 12
-    n16 = 768 * hidden + hidden + buckets * 2 * hidden
+        fmt = 2
+    else:
+        if len(data) < ZNN3_HEADER:
+            raise ValueError("truncated ZNN3 header")
+        buckets, kbuckets = struct.unpack_from("<ii", data, 8)
+        if not 1 <= buckets <= NNUE_MAX_BUCKETS:
+            raise ValueError("bad bucket count %d" % buckets)
+        if not 1 <= kbuckets <= NNUE_MAX_KING_BUCKETS:
+            raise ValueError("bad king bucket count %d" % kbuckets)
+        mirror = data[16]
+        if mirror not in (0, 1):
+            raise ValueError("bad mirror flag %d" % mirror)
+        table = tuple(bytearray(data[17:ZNN3_HEADER]))
+        if max(table) >= kbuckets:
+            raise ValueError("king bucket table entry %d >= KB=%d"
+                             % (max(table), kbuckets))
+        start = ZNN3_HEADER
+        fmt = 3
+    nft = kbuckets * 768 * hidden
+    n16 = nft + hidden + buckets * 2 * hidden
     expected = start + 2 * n16 + 4 * buckets
     if len(data) != expected:
-        raise ValueError("bad file length %d (expected %d for H=%d, B=%d)"
-                         % (len(data), expected, hidden, buckets))
+        raise ValueError("bad file length %d (expected %d for H=%d, B=%d%s)"
+                         % (len(data), expected, hidden, buckets,
+                            ", KB=%d" % kbuckets if fmt == 3 else ""))
     arr = array("h")
     if arr.itemsize != 2:
         raise ValueError("platform has no 16-bit array type")
     arr.frombytes(data[start:start + 2 * n16])
     if sys.byteorder != "little":
         arr.byteswap()
-    vals = arr.tolist()
     biases = struct.unpack_from("<%di" % buckets, data, start + 2 * n16)
-    nft = 768 * hidden
-    ft_rows = [vals[f * hidden:(f + 1) * hidden] for f in range(768)]
-    ft_bias = vals[nft:nft + hidden]
+    del data
+    # Slice the array row by row rather than converting it to one big
+    # list first: with king buckets the FT can hold millions of values,
+    # and a full tolist() copy next to the rows doubles the peak memory
+    # (notably under PyPy, which does not share small ints).
+    ft_rows = [arr[f * hidden:(f + 1) * hidden].tolist()
+               for f in range(kbuckets * 768)]
+    ft_bias = arr[nft:nft + hidden].tolist()
     outs = []
     for b in range(buckets):
         o = nft + hidden + b * 2 * hidden
-        outs.append((vals[o:o + hidden], vals[o + hidden:o + 2 * hidden],
-                     biases[b]))
-    net = Network(path, hidden, ft_rows, ft_bias, outs)
+        outs.append((arr[o:o + hidden].tolist(),
+                     arr[o + hidden:o + 2 * hidden].tolist(), biases[b]))
+    del arr
+    net = Network(path, hidden, ft_rows, ft_bias, outs, kbuckets, mirror,
+                  table, fmt)
     net.file_id = network_file_id(path)
     return net
 
@@ -567,28 +669,51 @@ class Position:
     def _set_nnue(self, net):
         if net is None:
             self.nn_net = self.nn_w = self.nn_b = self.nn_out = None
-            self.nn_range = None
+            self.nn_range = self.nn_ktab = None
             self.acc_w = self.acc_b = None
             return
         self.nn_net = net
-        self.nn_w = net.rows_w
-        self.nn_b = net.rows_b
+        # nn_w / nn_b: each perspective's current row table.  For a
+        # king-bucketed (ZNN3) net it depends on that side's king square
+        # (nn_ktab, None for KB=1 nets): make() switches it, and rebuilds
+        # that accumulator, when a king move changes the king state;
+        # unmake() recomputes it from king_sq.
+        self.nn_ktab = net.ktab
+        self.nn_w = net.rows_for(WHITE, self.king_sq[WHITE])
+        self.nn_b = net.rows_for(BLACK, self.king_sq[BLACK])
         self.nn_out = net.out
         self.nn_range = range(net.hidden)
         self.acc_w, self.acc_b = self.nnue_accumulators()
 
     def nnue_accumulators(self):
         """From-scratch (acc_w, acc_b) for the current board."""
-        rows_w, rows_b = self.nn_w, self.nn_b
-        acc_w = list(self.nn_net.ft_bias)
-        acc_b = list(acc_w)
+        return self.nnue_scratch(self.nn_w), self.nnue_scratch(self.nn_b)
+
+    def nnue_fill(self):
+        """Rebuild any accumulator left pending (None) by a king move that
+        changed its perspective's king state; returns (acc_w, acc_b).
+        Only king-bucketed (ZNN3) nets ever leave one pending."""
+        if self.nn_net is None:
+            return None, None
+        if self.acc_w is None:
+            self.acc_w = self.nnue_scratch(self.nn_w)
+        if self.acc_b is None:
+            self.acc_b = self.nnue_scratch(self.nn_b)
+        return self.acc_w, self.acc_b
+
+    def nnue_scratch(self, rows):
+        """From-scratch accumulator of the perspective whose current row
+        table is `rows`: ft_bias + the rows of every piece on the board."""
+        acc = list(self.nn_net.ft_bias)
+        R = self.nn_range
         board = self.board
         for sq in VALID_SQUARES:
             p = board[sq]
             if p:
-                acc_w = [a + r for a, r in zip(acc_w, rows_w[p][sq])]
-                acc_b = [a + r for a, r in zip(acc_b, rows_b[p][sq])]
-        return acc_w, acc_b
+                r = rows[p][sq]
+                for i in R:
+                    acc[i] += r[i]
+        return acc
 
     def compute_hash(self):
         h = 0
@@ -820,6 +945,10 @@ class Position:
 
         acc_w = self.acc_w
         acc_b = self.acc_b
+        if acc_w is None or acc_b is None:
+            # No net (HCE), or a king-bucketed net with a refresh pending.
+            if self.nn_w is not None:
+                acc_w, acc_b = self.nnue_fill()
         self.undo.append((move, captured, self.castling, self.ep,
                           self.halfmove, h, self.mg, self.eg, self.phase,
                           self.wpawns, self.bpawns, acc_w, acc_b))
@@ -964,6 +1093,26 @@ class Position:
 
         if piece & 7 == KING:
             self.king_sq[color] = to
+            # King-bucketed net: if the mover's king state (bucket or
+            # mirror side) changed, its perspective needs the new row
+            # table and a from-scratch accumulator (the incremental update
+            # above used the old table and is discarded).  The rebuild is
+            # lazy: the accumulator is set to None and rebuilt by
+            # nnue_fill() on the first evaluate() / make() / make_null()
+            # from this position, so a king move the search rejects as
+            # illegal (or prunes before using) costs nothing.  The
+            # opponent's perspective was updated incrementally: its king
+            # did not move.
+            kt = self.nn_ktab
+            if kt is not None:
+                t = kt[color][to]
+                if color == WHITE:
+                    if t is not self.nn_w:
+                        self.nn_w = t
+                        self.acc_w = None
+                elif t is not self.nn_b:
+                    self.nn_b = t
+                    self.acc_b = None
 
         self.castling &= CASTLE_MASK[frm] & CASTLE_MASK[to]
         h ^= Z_CASTLE[self.castling]
@@ -1029,8 +1178,19 @@ class Position:
 
         if piece & 7 == KING:
             self.king_sq[color] = frm
+            kt = self.nn_ktab
+            if kt is not None:
+                # Restore the king state's row table (the accumulator
+                # itself came back from the undo entry).
+                if color == WHITE:
+                    self.nn_w = kt[WHITE][frm]
+                else:
+                    self.nn_b = kt[BLACK][frm]
 
     def make_null(self):
+        if self.acc_w is None or self.acc_b is None:
+            if self.nn_w is not None:
+                self.nnue_fill()
         self.undo.append((0, 0, self.castling, self.ep,
                           self.halfmove, self.hash, self.mg, self.eg,
                           self.phase, self.wpawns, self.bpawns,
@@ -1137,6 +1297,9 @@ class Position:
         else:
             us = self.acc_b
             them = self.acc_w
+        if us is None or them is None:
+            self.nnue_fill()          # pending king-bucket refresh
+            return self.evaluate()
         w_us, w_them, s = out[self.npieces]   # output bucket by material
         for i in self.nn_range:
             a = us[i]
@@ -1691,6 +1854,9 @@ class UCIEngine:
             note = "NNUE %s (H=%d)" % (net.path, net.hidden)
             if net.buckets > 1:
                 note = note[:-1] + ", B=%d)" % net.buckets
+            if net.format == 3:
+                note = note[:-1] + ", KB=%d%s)" % (
+                    net.king_buckets, ", mirror" if net.mirror else "")
         # The interpreter matters a lot for NNUE speed (CPython pays far
         # more per accumulator element than PyPy), so report it.
         note += " on %s" % platform.python_implementation()

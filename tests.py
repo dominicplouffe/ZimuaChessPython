@@ -481,6 +481,84 @@ def write_test_net(path, hidden=TEST_NET_H, seed=2026, buckets=None):
         f.write(struct.pack("<%di" % len(outs), *[o[2] for o in outs]))
 
 
+def king_bucket_layout(n):
+    """(mirror, table[64]) of the predefined --king-buckets layouts (see
+    nnue/README.md), written out independently of train.py."""
+    def half(sq):           # sq on files a-d
+        f, r = sq & 7, sq >> 3
+        if n == 1:
+            return 0
+        if n == 4:
+            return (0 if f < 2 else 1) if r == 0 else (2 if r == 1 else 3)
+        if n == 8:
+            if r == 0:
+                return f
+            if r == 1:
+                return 4 if f < 2 else 5
+            return 6 if r < 4 else 7
+        if n == 16:
+            if r < 2:
+                return r * 4 + f
+            if r < 4:
+                return 8 + 2 * (r - 2) + (f >= 2)
+            return (12 if r < 6 else 14) + (f >= 2)
+        if n == 32:
+            return r * 4 + f
+        raise ValueError(n)
+    return (1 if n > 1 else 0), [half(sq if sq & 7 < 4 else sq ^ 7)
+                                 for sq in range(64)]
+
+
+def write_test_net3(path, hidden=TEST_NET_H, buckets=8, kbuckets=4,
+                    seed=303, mirror=None, table=None):
+    """Deterministic ZNN3 test network: like write_test_net (material
+    neurons 0-3) but every king bucket has its own noise rows and its own
+    material weights, so a wrong king bucket or a missed mirror changes
+    the eval."""
+    rng = random.Random(seed)
+    if table is None:
+        lay_mirror, table = king_bucket_layout(kbuckets)
+        if mirror is None:
+            mirror = lay_mirror
+    val = (6, 18, 18, 30, 54, 0)
+    ft = []
+    for kb in range(kbuckets):
+        for f in range(768):
+            rel, pt = divmod(f // 64, 6)
+            for j in range(hidden):
+                ft.append((val[pt] + (kb % 5) if rel == 0 else kb % 3)
+                          if j < 4 else rng.randint(-9, 9))
+    ftb = [0 if j < 4 else rng.randint(0, 128) for j in range(hidden)]
+    with open(path, "wb") as f:
+        f.write(b"ZNN3" + struct.pack("<iii", hidden, buckets, kbuckets)
+                + bytes([mirror]) + bytes(table))
+        f.write(struct.pack("<%dh" % len(ft), *ft))
+        f.write(struct.pack("<%dh" % hidden, *ftb))
+        for b in range(buckets):
+            mat = 127 - 9 * b
+            f.write(struct.pack("<%dh" % (2 * hidden),
+                                *([mat if j < 4 else rng.randint(-5, 5)
+                                   for j in range(hidden)] +
+                                  [-mat if j < 4 else rng.randint(-5, 5)
+                                   for j in range(hidden)])))
+        f.write(struct.pack("<%di" % buckets,
+                            *[rng.randint(-2000, 2000)
+                              for _ in range(buckets)]))
+
+
+def flip_files_fen(fen):
+    """Mirror the board left-right (a<->h).  Castling rights are dropped
+    (they do not affect the eval); the en passant file is flipped."""
+    parts = fen.split()
+    board = "/".join(row[::-1] for row in
+                     ("".join("1" * int(c) if c.isdigit() else c
+                              for c in r) for r in parts[0].split("/")))
+    ep = parts[3]
+    if ep != "-":
+        ep = "hgfedcba"["abcdefgh".index(ep[0])] + ep[1]
+    return " ".join([board, parts[1], "-", ep] + parts[4:])
+
+
 def mirror_fen(fen):
     """Swap colors and flip the board vertically (python-chess mirror())."""
     parts = fen.split()
@@ -502,6 +580,25 @@ def reference_nn_eval(net, fen):
     hidden = net.hidden
     acc = {0: list(net.ft_bias), 1: list(net.ft_bias)}
     rows = fen.split()[0].split("/")
+    # King state of each perspective (ZNN3; KB=1 nets: bucket 0, no
+    # mirror): own king square in relative coordinates -> (base, xor).
+    kings = {}
+    for r, row in enumerate(rows):
+        f = 0
+        for ch in row:
+            if ch.isdigit():
+                f += int(ch)
+                continue
+            if ch in "Kk":
+                kings[ch == "K"] = (7 - r) * 8 + f
+            f += 1
+    table = getattr(net, "kb_table", (0,) * 64)
+    mirror = getattr(net, "mirror", 0)
+    state = {}
+    for persp, white in ((0, True), (1, False)):
+        ksq = kings.get(white, 0) ^ (0 if white else 56)
+        x = 7 if mirror and ksq % 8 >= 4 else 0
+        state[persp] = (table[ksq ^ x] * 768, x)
     npieces = sum(ch.isalpha() for ch in fen.split()[0])
     bucket = min(max((npieces - 2) // 4, 0), net.buckets - 1)
     out_us, out_them, out_bias = net.outs[bucket]
@@ -515,8 +612,10 @@ def reference_nn_eval(net, fen):
             pt = "pnbrqk".index(ch.lower())
             white = ch.isupper()
             sq = rank * 8 + f
-            fw = ((0 if white else 1) * 6 + pt) * 64 + sq
-            fb = ((1 if white else 0) * 6 + pt) * 64 + (sq ^ 56)
+            fw = state[0][0] + ((0 if white else 1) * 6 + pt) * 64 \
+                + (sq ^ state[0][1])
+            fb = state[1][0] + ((1 if white else 0) * 6 + pt) * 64 \
+                + (sq ^ 56 ^ state[1][1])
             for j in range(hidden):
                 acc[0][j] += net.ft_rows[fw][j]
                 acc[1][j] += net.ft_rows[fb][j]
@@ -563,6 +662,11 @@ NN_FENS_SPARSE = [
 # computed by the engine before output buckets existed: ZNN1 support must
 # not change a single value.
 ZNN1_REGRESSION_EVALS = [16, 18, 22, 27, 20, 13, 13, 29]
+# Evaluations of NN_FENS + NN_FENS_SPARSE by the ZNN2 test net
+# (write_test_net(buckets=8)) as computed by the engine before king
+# buckets (ZNN3) existed.
+ZNN2_REGRESSION_EVALS = [-6, 11, 58, 42, 47, -8, -8, 51,
+                         22, -645, 695, -396, 302, -159, -58, -184]
 
 
 def check_rejected(label, blob):
@@ -635,6 +739,10 @@ def test_nnue_loader(path, path2):
           got == ZNN1_REGRESSION_EVALS, "got %s" % got)
     fens = NN_FENS + NN_FENS_SPARSE
     want = [Position(f).evaluate() for f in fens]
+    engine.set_network(net2)
+    got = [Position(f).evaluate() for f in fens]
+    check("ZNN2 evals unchanged (regression values)",
+          got == ZNN2_REGRESSION_EVALS, "got %s" % got)
     hdr_len = 8 + 2 * 769 * TEST_NET_H
     same_dir = tempfile.mkdtemp(prefix="zimua-nn-")
     same = os.path.join(same_dir, "same.nnue")
@@ -736,8 +844,9 @@ def test_piece_count():
 def test_nnue_incremental(net):
     """Accumulators after every make / unmake / null move must equal a
     from-scratch rebuild; evaluation must match the contract reference."""
-    print("nnue incremental accumulators (H=%d, B=%d):"
-          % (net.hidden, net.buckets))
+    print("nnue incremental accumulators (H=%d, B=%d%s):"
+          % (net.hidden, net.buckets, ", KB=%d" % net.king_buckets
+             if net.king_buckets > 1 else ""))
     engine.set_network(net)
     bad = []
 
@@ -746,7 +855,7 @@ def test_nnue_incremental(net):
         return f.acc_w, f.acc_b
 
     def walk(pos, depth):
-        accs = (pos.acc_w, pos.acc_b)
+        accs = pos.nnue_fill()
         if accs != fresh_accs(pos):
             bad.append("make " + pos.to_fen())
             return
@@ -757,15 +866,15 @@ def test_nnue_incremental(net):
             if not pos.attacked(pos.king_sq[pos.side ^ 1], pos.side):
                 walk(pos, depth - 1)
             pos.unmake()
-            if (pos.acc_w, pos.acc_b) != accs:
+            if pos.nnue_fill() != accs:
                 bad.append("unmake " + pos.to_fen())
                 return
         if not pos.in_check():
             pos.make_null()
-            if (pos.acc_w, pos.acc_b) != fresh_accs(pos):
+            if pos.nnue_fill() != fresh_accs(pos):
                 bad.append("null " + pos.to_fen())
             pos.unmake_null()
-            if (pos.acc_w, pos.acc_b) != accs:
+            if pos.nnue_fill() != accs:
                 bad.append("unmake_null " + pos.to_fen())
 
     for fen in NN_FENS:
@@ -798,8 +907,8 @@ def test_nnue_incremental(net):
                     flags.add("capture-promo")
                 pos.make(m)
                 history.append(m)
-            history.append((pos.acc_w, pos.acc_b))
-            if (pos.acc_w, pos.acc_b) != fresh_accs(pos):
+            history.append(pos.nnue_fill())
+            if pos.nnue_fill() != fresh_accs(pos):
                 bad.append(pos.to_fen())
                 break
             if ply % 7 == 0 and \
@@ -814,7 +923,7 @@ def test_nnue_incremental(net):
                 pos.unmake_null()
             else:
                 pos.unmake()
-            if (pos.acc_w, pos.acc_b) != fresh_accs(pos):
+            if pos.nnue_fill() != fresh_accs(pos):
                 bad.append("unwind " + pos.to_fen())
     check("%d random playouts with null moves, unwound" % games, not bad,
           bad[0] if bad else "")
@@ -858,7 +967,7 @@ def test_nnue_incremental(net):
                 pos.unmake_null()
             else:
                 pos.unmake()
-            if len(pos.acc_w) != 8 or (pos.acc_w, pos.acc_b) != fresh_accs(pos):
+            if len(pos.acc_w) != 8 or pos.nnue_fill() != fresh_accs(pos):
                 bad.append("unwind after switch " + pos.to_fen())
             pos.evaluate()
     engine.set_network(net)
@@ -867,9 +976,9 @@ def test_nnue_incremental(net):
 
     # A real search leaves the accumulators exactly as it found them.
     pos = Position(NN_FENS[1])
-    before = (pos.acc_w, pos.acc_b)
+    before = pos.nnue_fill()
     Searcher().search(pos, max_depth=3, info=False)
-    check("search restores accumulators", (pos.acc_w, pos.acc_b) == before
+    check("search restores accumulators", pos.nnue_fill() == before
           and before == fresh_accs(pos))
 
     # Integer inference matches the contract (bucket included), computed
@@ -881,7 +990,9 @@ def test_nnue_incremental(net):
 
 
 def test_nnue_symmetry(net):
-    print("nnue symmetry (H=%d, B=%d):" % (net.hidden, net.buckets))
+    print("nnue symmetry (H=%d, B=%d%s):"
+          % (net.hidden, net.buckets, ", KB=%d" % net.king_buckets
+             if net.king_buckets > 1 else ""))
     engine.set_network(net)
     fens = list(NN_FENS + NN_FENS_SPARSE)
     rng = random.Random(11)
@@ -906,7 +1017,256 @@ def test_nnue_symmetry(net):
               str(sorted(used)))
 
 
-def test_nnue_uci(net_path, net2_path):
+# FENs where kings can cross king-bucket boundaries and the d/e file
+# boundary: castling both sides for both colours, en passant, promotions
+# (incl. capture-promotions) and bare-king endgames.
+KB_FENS = [
+    "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
+    "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R b KQkq - 0 1",
+    "r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1",
+    "r3k2r/8/8/8/8/8/8/R3K2R b KQkq - 0 1",
+    "n1n5/PPPk4/8/8/8/8/4Kppp/5N1N w - - 0 1",
+    "n1n5/PPPk4/8/8/8/8/4Kppp/5N1N b - - 0 1",
+    "rnbqkbnr/ppp1p1pp/8/3pPp2/8/8/PPPP1PPP/RNBQKBNR w KQkq f6 0 3",
+    "rnbqkbnr/pppp1ppp/8/8/3PpP2/8/PPP1P1PP/RNBQKBNR b KQkq d3 0 3",
+    "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1",
+    "8/8/3k4/8/3pP3/8/8/3K4 b - e3 0 1",
+    "8/8/8/3k4/8/8/2P5/3K4 w - - 0 1",
+]
+
+
+def test_nnue_king_buckets(net, label):
+    """ZNN3 (king-bucketed) incremental accumulators, row tables, refreshes
+    and the left-right mirror."""
+    print("nnue king buckets %s (H=%d, B=%d, KB=%d, mirror=%d):"
+          % (label, net.hidden, net.buckets, net.king_buckets, net.mirror))
+    engine.set_network(net)
+
+    def fresh_accs(pos):
+        f = Position(pos.to_fen())
+        return f.acc_w, f.acc_b
+
+    def tables_ok(pos):
+        return (pos.nn_w is net.rows_for(engine.WHITE,
+                                         pos.king_sq[engine.WHITE]) and
+                pos.nn_b is net.rows_for(engine.BLACK,
+                                         pos.king_sq[engine.BLACK]))
+
+    def kstate(pos, c):
+        ksq = engine.SQ64[pos.king_sq[c]] ^ (0 if c == engine.WHITE else 56)
+        return engine.nnue_king_state(ksq, net.mirror, net.kb_table)
+
+    rng = random.Random(net.king_buckets * 7 + net.mirror)
+    bad = []
+    seen = set()
+    games = 24 if QUICK else 80
+    for g in range(games):
+        pos = Position(KB_FENS[g % len(KB_FENS)])
+        history = []
+        for ply in range(120):
+            legal = pos.gen_legal()
+            if not legal:
+                break
+            if not pos.in_check() and rng.random() < 0.08:
+                pos.make_null()
+                history.append(None)
+                seen.add("null")
+            else:
+                kmoves = [x for x in legal
+                          if pos.board[x & 127] & 7 == engine.KING]
+                special = [x for x in legal if x >> 14]
+                r = rng.random()
+                m = rng.choice(special if special and r < 0.35 else
+                               kmoves if kmoves and r < 0.75 else legal)
+                frm, to = m & 127, (m >> 7) & 127
+                c = pos.side
+                if (m >> 14) & 7:
+                    seen.add("capture-promo" if pos.board[to] else "promo")
+                if m >> 17 == engine.FLAG_EP:
+                    seen.add("ep")
+                if m >> 17 == engine.FLAG_CASTLE:
+                    seen.add("castle-%s-%s" % ("wb"[c],
+                                               "k" if to > frm else "q"))
+                before = kstate(pos, c) if kmoves else None
+                pos.make(m)
+                if pos.board[to] & 7 == engine.KING:
+                    after = kstate(pos, c)
+                    if after[0] != before[0]:
+                        seen.add("bucket-change")
+                    if after[1] != before[1]:
+                        seen.add("d/e-crossing")
+                history.append(m)
+            if not tables_ok(pos):
+                bad.append("tables " + pos.to_fen())
+                break
+            # Exercise every way a pending (lazy) refresh gets filled:
+            # evaluate() first, an explicit check, or neither (the next
+            # make() / make_null() fills it).
+            r = rng.random()
+            if r < 0.3:
+                history.append(None)
+                continue
+            if r < 0.6 and pos.evaluate() != \
+                    reference_nn_eval(net, pos.to_fen()):
+                bad.append("eval " + pos.to_fen())
+                break
+            history.append(pos.nnue_fill())
+            if pos.nnue_fill() != fresh_accs(pos):
+                bad.append("make " + pos.to_fen())
+                break
+        while history and not bad:
+            acc = history.pop()
+            if acc is not None and pos.nnue_fill() != acc:
+                bad.append("restore " + pos.to_fen())
+                break
+            m = history.pop()
+            if m is None:
+                pos.unmake_null()
+            else:
+                pos.unmake()
+            if pos.nnue_fill() != fresh_accs(pos) or \
+                    not tables_ok(pos):
+                bad.append("unmake " + pos.to_fen())
+        if bad:
+            break
+    check("%d king-heavy playouts: incremental == from scratch after "
+          "every make/unmake/null" % games, not bad, bad[0] if bad else "")
+    want = {"null", "ep", "promo", "capture-promo", "castle-w-k",
+            "castle-w-q", "castle-b-k", "castle-b-q", "bucket-change"}
+    if net.mirror:
+        want.add("d/e-crossing")
+    check("playouts covered king-bucket changes%s, castling (both sides, "
+          "both colours), ep, (capture-)promotions, null moves"
+          % (", d/e crossings" if net.mirror else ""),
+          seen >= want, "missing %s" % sorted(want - seen))
+
+    # Perft-tree walk: every move from the castling FENs, two plies deep.
+    bad = []
+
+    def walk(pos, depth):
+        accs = pos.nnue_fill()
+        if accs != fresh_accs(pos) or not tables_ok(pos):
+            bad.append("make " + pos.to_fen())
+            return
+        if depth == 0:
+            return
+        for m in pos.gen_moves():
+            pos.make(m)
+            if not pos.attacked(pos.king_sq[pos.side ^ 1], pos.side):
+                walk(pos, depth - 1)
+            pos.unmake()
+            if pos.nnue_fill() != accs or not tables_ok(pos):
+                bad.append("unmake " + pos.to_fen())
+                return
+    for fen in KB_FENS[:4]:
+        walk(Position(fen), 2)
+    check("perft-tree walks from castling positions", not bad,
+          bad[0] if bad else "")
+
+    # Search restores everything; eval matches the reference everywhere.
+    pos = Position(KB_FENS[0])
+    before = (pos.acc_w, pos.acc_b, pos.nn_w, pos.nn_b)
+    Searcher().search(pos, max_depth=3, info=False)
+    check("search restores accumulators and row tables",
+          (pos.acc_w, pos.acc_b, pos.nn_w, pos.nn_b) == before)
+    fens = NN_FENS + NN_FENS_SPARSE + KB_FENS
+    mism = [f for f in fens
+            if Position(f).evaluate() != reference_nn_eval(net, f)]
+    check("evaluate() matches contract reference (king buckets)", not mism,
+          mism[0] if mism else "")
+    asym = [f for f in fens
+            if Position(f).evaluate() != Position(mirror_fen(f)).evaluate()]
+    check("colour-flip mirror symmetry", not asym, asym[0] if asym else "")
+    if net.mirror:
+        lr = [f for f in fens if Position(f).evaluate()
+              != Position(flip_files_fen(f)).evaluate()]
+        check("mirror=1: left-right flipped position evaluates the same",
+              not lr, lr[0] if lr else "")
+    # Distinct king buckets really give distinct evals.
+    evals = set(Position("8/8/8/3k4/8/8/2P5/%s w - - 0 1" % k).evaluate()
+                for k in ("K7", "1K6", "2K5", "3K4", "8/K7", "8/8/K7"))
+    check("king placement changes the eval", len(evals) >= 3,
+          str(sorted(evals)))
+
+
+def test_nnue_znn3_loader(path, path2_same):
+    """ZNN3 loader: header fields, rejections, and KB=1/mirror=0 ZNN3 ==
+    the ZNN2 net with the same weights."""
+    print("nnue ZNN3 loader:")
+    net = engine.load_network(path)
+    mirror, table = king_bucket_layout(4)
+    check("loads ZNN3 test net (H=%d, B=8, KB=4, mirror)" % TEST_NET_H,
+          net.hidden == TEST_NET_H and net.buckets == 8 and
+          net.king_buckets == 4 and net.mirror == 1 and net.format == 3 and
+          list(net.kb_table) == table and len(net.ft_rows) == 4 * 768)
+    check("ZNN1/ZNN2 nets load as KB=1, mirror=0, zero table",
+          all(n.king_buckets == 1 and n.mirror == 0 and n.ktab is None and
+              n.kb_table == (0,) * 64 and n.format == f
+              for n, f in ((engine.load_network(path2_same[0]), 1),
+                           (engine.load_network(path2_same[1]), 2))))
+    with open(path, "rb") as f:
+        data = f.read()
+    hdr = data[:81]
+    body = data[81:]
+
+    def with_table(i, v):
+        t = bytearray(hdr)
+        t[17 + i] = v
+        return bytes(t) + body
+    for label, blob in (
+            ("ZNN3 truncated", data[:-1]),
+            ("ZNN3 trailing byte", data + b"\0"),
+            ("ZNN3 header only", hdr),
+            ("ZNN3 truncated header", hdr[:40]),
+            ("ZNN3 table value == KB", with_table(5, 4)),
+            ("ZNN3 table value 255 (unused e-h entry)", with_table(63, 255)),
+            ("ZNN3 mirror byte 2", hdr[:16] + b"\2" + hdr[17:] + body),
+            ("ZNN3 KB=0", hdr[:12] + struct.pack("<i", 0) + hdr[16:] + body),
+            ("ZNN3 KB=65", hdr[:12] + struct.pack("<i", 65) + hdr[16:]
+             + body),
+            ("ZNN3 wrong KB (3)", hdr[:12] + struct.pack("<i", 3)
+             + bytes(hdr[16:17]) + bytes(min(v, 2) for v in hdr[17:81])
+             + body),
+            ("ZNN3 wrong KB (5)", hdr[:12] + struct.pack("<i", 5) + hdr[16:]
+             + body),
+            ("ZNN3 B=0", hdr[:8] + struct.pack("<i", 0) + hdr[12:] + body),
+            ("ZNN3 wrong H", hdr[:4] + struct.pack("<i", 17) + hdr[8:]
+             + body)):
+        check_rejected(label, blob)
+
+    # ZNN3 with KB=1, mirror=0 is exactly the ZNN2 net it was built from.
+    with open(path2_same[1], "rb") as f:
+        d2 = f.read()
+    same_dir = tempfile.mkdtemp(prefix="zimua-nn-")
+    same = os.path.join(same_dir, "same3.nnue")
+    fens = NN_FENS + NN_FENS_SPARSE + KB_FENS
+    try:
+        with open(same, "wb") as f:
+            f.write(b"ZNN3" + d2[4:12] + struct.pack("<i", 1) + b"\0"
+                    + bytes(64) + d2[12:])
+        n3 = engine.load_network(same)
+        engine.set_network(engine.load_network(path2_same[1]))
+        want = [Position(f).evaluate() for f in fens]
+        engine.set_network(n3)
+        got = [Position(f).evaluate() for f in fens]
+        check("ZNN3 KB=1 mirror=0 == the same ZNN2 net", got == want and
+              n3.format == 3 and n3.ktab is None, "got %s" % got)
+        # Same FT block in every king bucket, no mirror: also identical.
+        with open(same, "wb") as f:
+            ft = d2[12:12 + 2 * 768 * TEST_NET_H]
+            f.write(b"ZNN3" + d2[4:12] + struct.pack("<i", 3) + b"\0"
+                    + bytes(i % 3 for i in range(64)) + ft * 3 + d2[12 + len(ft):])
+        engine.set_network(engine.load_network(same))
+        got = [Position(f).evaluate() for f in fens]
+        check("ZNN3 KB=3 with identical blocks == the same ZNN2 net",
+              got == want, "got %s" % got)
+    finally:
+        os.remove(same)
+        os.rmdir(same_dir)
+    engine.set_network(net)
+
+
+def test_nnue_uci(net_path, net2_path, net3_path=None):
     print("uci eval options:")
     proc = subprocess.Popen([sys.executable, "main.py"],
                             stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -983,6 +1343,30 @@ def test_nnue_uci(net_path, net2_path):
         check("search with ZNN2 net -> bestmove",
               any(l.startswith("bestmove") and "0000" not in l
                   for l in lines))
+        if net3_path:
+            # King-bucketed ZNN3 net: reported with KB= and mirror.
+            send("setoption name EvalFile value %s" % net3_path)
+            send("position fen %s" % KB_FENS[0])
+            send("isready")
+            lines = read_until("readyok")
+            check("EvalFile loads ZNN3 net (H=%d, B=8, KB=4, mirror)"
+                  % TEST_NET_H,
+                  any("info string eval: NNUE" in l and
+                      "(H=%d, B=8, KB=4, mirror) " % TEST_NET_H in l
+                      for l in lines), str(lines))
+            send("eval")
+            send("isready")
+            lines = read_until("readyok")
+            want_nn = reference_nn_eval(engine.load_network(net3_path),
+                                        KB_FENS[0])
+            check("eval prints king-bucketed NNUE score",
+                  any(l == "info string NNUE eval (side to move): %d cp"
+                      % want_nn for l in lines), str(lines))
+            send("go depth 3")
+            lines = read_until("bestmove", timeout=30)
+            check("search with ZNN3 net -> bestmove",
+                  any(l.startswith("bestmove") and "0000" not in l
+                      for l in lines))
         # A corrupt ZNN2 file falls back to the HCE.
         bad_dir = tempfile.mkdtemp(prefix="zimua-nn-")
         bad_path = os.path.join(bad_dir, "short.nnue")
@@ -1110,6 +1494,17 @@ def main():
     test_net2_path = os.path.join(tmpdir, "test-b8.nnue")
     write_test_net(test_net2_path, buckets=8)
     test_net2 = engine.load_network(test_net2_path)
+    test_net3_path = os.path.join(tmpdir, "test-kb4.nnue")
+    write_test_net3(test_net3_path, kbuckets=4)
+    test_net3 = engine.load_network(test_net3_path)
+    test_net3b_path = os.path.join(tmpdir, "test-kb32.nnue")
+    write_test_net3(test_net3b_path, kbuckets=32, seed=404)
+    test_net3b = engine.load_network(test_net3b_path)
+    # KB=8 layout without the mirror (all 64 entries used as-is).
+    test_net3c_path = os.path.join(tmpdir, "test-kb8-nomirror.nnue")
+    write_test_net3(test_net3c_path, kbuckets=8, seed=505, mirror=0,
+                    table=[(sq >> 3) for sq in range(64)])
+    test_net3c = engine.load_network(test_net3c_path)
     try:
         engine.set_network(None)
         run_rules_and_search("hand-crafted eval", True)
@@ -1128,13 +1523,22 @@ def main():
         for net in (test_net, test_net2):
             test_nnue_incremental(net)
             test_nnue_symmetry(net)
+        test_nnue_znn3_loader(test_net3_path, (test_net_path,
+                                               test_net2_path))
+        for net, label in ((test_net3, "KB=4 mirror"),
+                           (test_net3b, "KB=32 mirror"),
+                           (test_net3c, "KB=8 no mirror")):
+            test_nnue_king_buckets(net, label)
+        test_nnue_incremental(test_net3)
+        test_nnue_symmetry(test_net3)
         engine.set_network(default_net)
         test_uci()
-        test_nnue_uci(test_net_path, test_net2_path)
+        test_nnue_uci(test_net_path, test_net2_path, test_net3_path)
     finally:
         engine.set_network(default_net)
-        os.remove(test_net_path)
-        os.remove(test_net2_path)
+        for pth in (test_net_path, test_net2_path, test_net3_path,
+                    test_net3b_path, test_net3c_path):
+            os.remove(pth)
         os.rmdir(tmpdir)
     dt = time.time() - t0
     print()
