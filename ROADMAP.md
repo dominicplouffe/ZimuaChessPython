@@ -18,7 +18,7 @@ and keep only what actually wins games.
 | Eval | NNUE since v1.8; v1.10: 768→64→1 with 8 material-indexed output buckets (ZNN2), trained on gen1+gen2 Stockfish-labelled self-play data (see X5, N1, N2). King-bucket inputs (ZNN3) supported but not shipped (N4). Fallback: material + tapered PeSTO piece-square tables + passed pawns (incrementally maintained), tempo bonus |
 | Draw handling | Repetition, fifty-move (with checkmate-on-100th-ply exception), insufficient material — inside the search |
 | Protocol | UCI: `uci`, `isready`, `setoption`, `ucinewgame`, `position`, `go` (movetime / wtime / btime / winc / binc / movestogo / depth / nodes / infinite), `stop`, `quit`; search on a thread so `stop` is instant; `ThinkTime` and `MoveOverhead` options; debug commands `d`, `perft`, `eval` |
-| Time management | movetime, fixed ThinkTime, clock budget `remaining/30 + 0.75·inc` capped at half the clock, don't-start-what-you-can't-finish iteration guard |
+| Time management | Since v1.11: movetime/ThinkTime use the full time; clock target `remaining/movestogo + 0.75·inc` (≤ ¼ clock), no new iteration after 0.6×target, hard abort at min(3×target, 0.35×remaining); aborted iterations keep their completed root moves; MoveOverhead 20 ms |
 | Testing | `tests.py`: perft suite, incremental-state consistency over a search tree, tactics, draw rules, python-chess cross-validation, end-to-end UCI subprocess tests |
 
 Baseline performance (M-series Mac, CPython): ~45–55k nodes/sec, depth ~8
@@ -164,7 +164,12 @@ nps cost). `currmove`/`currmovenumber` not done.
 reply. Meaningful in engine matches; irrelevant for analysis. Threading is
 already in place, so this is mostly protocol state-machine work.
 
-**U5. Smarter time management** — *Priority 14 · Impact: small (~+10–20 Elo in games) · Effort: small*
+**U5. Smarter time management** — ✅ **basic fix DONE 2026-12-12, shipped in v1.11** — *measured: +236 Elo at 100 ms/move, +45 (CI −11..+104) on a 10+0.1 clock*
+The engine used under half its time: it stopped starting iterations at
+half the limit, discarded iterations the deadline cut off, and
+MoveOverhead (50 ms) ate half of a 100 ms move. Now: no soft stop for
+fixed time per move, soft/hard limits on a clock, completed root moves
+of aborted iterations are kept, MoveOverhead 20 ms. Still open (below):
 Stop early when the best move has been stable across iterations; extend
 (within a hard cap) when the best move keeps changing or the score drops
 sharply between iterations.
@@ -229,6 +234,7 @@ other; (3) the gain grows with time control.
 | X5 | NNUE evaluation | ✅ v1.8: H=64 net, +28 Elo (600 games, CI +2..+55) at 100 ms; ~+190 vs v1.7 in a 60+1 round-robin (all net sizes +145–190) |
 | N1 | NNUE output buckets (+ more data) | ✅ v1.9: B=8, ~3.1M positions, +62 Elo vs v1.8 (600 games, CI +37..+88); buckets vs data share not separated |
 | N2 | Second-generation data (gen2 from v1.9's own games) | ✅ v1.10: +115 Elo vs v1.9 (600 games, CI +89..+141) |
+| U5 | Time management (basic) | ✅ v1.11: +236 Elo at 100 ms (137 games), +45 on 10+0.1 clock (100 games) |
 | N4 | King-bucket inputs (HalfKA-style, ZNN3) | ⏸ built; KB=4 measured ~45 Elo below the same net without it at current data size — parked |
 | — | Wider net H=128 (with buckets) | ❌ −30 vs v1.9 (300 games) — width is not the lever at this speed |
 | X1 | PyPy | ✅ +269 Elo measured; default via wrappers |
@@ -284,7 +290,7 @@ bench and a self-vs-self noise floor before spending a match on them.
 | **N3 Retune search margins for the net** | Lower priority after the v1.9 analysis (only ~10% of errors were search misses within Zimua's depth) |
 | **T1 Texel tuning on the matches/ archive** | Highest expected value in the dossier: fit PSTs/passers/values by logistic regression on own games (+ Stockfish-labeled positions), zero runtime cost. The `--nodes` match mode (T4) exists to validate the result cheaply |
 | U1 MultiPV | Analysis usability; no strength claim, no per-node cost |
-| U5 Smarter time management | Needs clock-TC support in match.py first (movetime matches can't measure it) |
+| U5 Smarter time management (stability) | Basic fix shipped in v1.11 (+236 @100 ms). Next: stop early when the best move is stable, extend when it keeps changing; measure on a clock (tournament.py) — match.py movetime cannot |
 | Value tuning of existing terms | PASSED_/SHIELD_ magnitudes are guesses that happened to win; a systematic sweep could add real Elo without new cost |
 | U4 Ponder | Protocol state machine; free strength in GUI games |
 | E5 mobility, full SEE, X2 book | All carry the per-node-cost risk or big dependencies; attempt only with a plan to beat the meta-lesson |

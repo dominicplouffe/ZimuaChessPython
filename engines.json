@@ -2,5 +2,6 @@
     {"name": "Zimua 1.8", "cmd": "./versions/zimua-1.8.sh"},
     {"name": "Zimua 1.9", "cmd": "./versions/zimua-1.9.sh"},
     {"name": "Zimua 1.10", "cmd": "./versions/zimua-1.10.sh"},
-    {"name": "Zimua 1.11-dev TB", "cmd": "./ziuma.sh", "options": {"SyzygyPath": "~/syzygy"}}
+    {"name": "Zimua 1.11", "cmd": "./versions/zimua-1.11.sh"},
+    {"name": "Zimua 1.12-dev TB", "cmd": "./ziuma.sh", "options": {"SyzygyPath": "~/syzygy"}}
 ]
