@@ -870,6 +870,37 @@ weakens the bot's play and skews the measurements.
 - Tests: `python3 tests_lichess.py` (no network, about 1.5 minutes; uses an instant
   fake UCI engine, and python-chess as move referee when installed).
 
+## Puzzles (puzzles.py)
+
+Lichess's whole puzzle database (several million rated, themed puzzles) is
+a free download: https://database.lichess.org/#puzzles
+(`lichess_db_puzzle.csv.zst`, about 250 MB). Bots cannot play rated
+puzzles on the site, but the puzzles make an excellent offline tactics
+test:
+
+```sh
+.venv/bin/python puzzles.py data/lichess_db_puzzle.csv.zst --sample 2000 \
+    --movetime 1000 --report data/puzzles.md --failed data/puzzles-failed.csv
+```
+
+It samples puzzles evenly across rating bands (`--sample`, `--band`,
+`--min-rating`/`--max-rating`, `--themes mateIn2,fork`, puzzles played
+at least `--min-plays` times), lets the engine (`--engine`, default
+`./ziuma.sh`; `--option NAME=VALUE`) solve them with a fixed
+`--movetime`/`--depth`/`--nodes` per move on `--workers` parallel
+processes (default: cores - 1), and reports the success rate per rating
+band and per theme (weakest first), the failed puzzles with links, and an
+**estimated puzzle rating**: the Lichess puzzle rating at which the
+engine solves half the puzzles (a maximum-likelihood Elo fit, with a 95%
+interval). Puzzle ratings are Lichess's own scale, and the estimate
+depends on the time per move. A puzzle counts as solved when every
+engine move matches the solution, or the engine delivers mate (as on
+Lichess). `--failed` writes the misses in the same CSV format; re-test
+them after a change with `puzzles.py data/puzzles-failed.csv --all`.
+Reading `.zst` needs Python 3.14+ or `pip install zstandard`; otherwise
+unpack it with `zstd -d`. Don't run it alongside matches or tournaments
+(it uses several cores).
+
 ## Tests
 
 ```sh
