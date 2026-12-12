@@ -17,12 +17,14 @@ games, **+115 Elo** over v1.9 (600 games, CI +89..+141). See
 [Neural-network evaluation](#neural-network-evaluation-nnue) below.
 
 **How strong is it?** A first absolute check: Zimua 1.10 won **15 of 15
-games** against Stockfish limited to `UCI_Elo 1850` (`UCI_LimitStrength`).
+games** against Stockfish limited to `UCI_Elo 1850` (`UCI_LimitStrength`),
+at 60s+0.6s per game — the time control Stockfish's `UCI_Elo` is
+calibrated at.
 A perfect 15-game score means Zimua is at least ~260 Elo stronger than that
 opponent with 95% confidence, so it plays **above roughly 2100** on that
 scale (lower bound; the true figure may be higher). Caveats: Stockfish's
-`UCI_Elo` is anchored to the CCRL engine rating list (calibrated at about
-60s+0.6s), which is not the FIDE scale for human players; a
+`UCI_Elo` is anchored to the CCRL engine rating list, which is not the
+FIDE scale for human players; a
 strength-limited Stockfish plays differently from a genuine engine of that
 rating; and this is a short series on the author's machine. Next:
 bracket the rating with Stockfish at `UCI_Elo` 2200 and 2500 (50-100
