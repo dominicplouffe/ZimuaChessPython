@@ -1,12 +1,6 @@
 [
-    {"name": "Zimua 1.0", "cmd": "./versions/zimua-1.0.sh"},
-    {"name": "Zimua 1.1", "cmd": "./versions/zimua-1.1.sh"},
-    {"name": "Zimua 1.2", "cmd": "./versions/zimua-1.2.sh"},
-    {"name": "Zimua 1.3", "cmd": "./versions/zimua-1.3.sh"},
-    {"name": "Zimua 1.4", "cmd": "./versions/zimua-1.4.sh"},
-    {"name": "Zimua 1.6", "cmd": "./versions/zimua-1.6.sh"},
-    {"name": "Zimua 1.7", "cmd": "./versions/zimua-1.7.sh"},
     {"name": "Zimua 1.8", "cmd": "./versions/zimua-1.8.sh"},
     {"name": "Zimua 1.9", "cmd": "./versions/zimua-1.9.sh"},
-    {"name": "Zimua 1.10", "cmd": "./versions/zimua-1.10.sh"}
+    {"name": "Zimua 1.10", "cmd": "./versions/zimua-1.10.sh"},
+    {"name": "Zimua 1.11-dev TB", "cmd": "./ziuma.sh", "options": {"SyzygyPath": "~/syzygy"}}
 ]
