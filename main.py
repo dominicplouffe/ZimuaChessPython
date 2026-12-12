@@ -1790,7 +1790,7 @@ class Searcher:
 
     def qsearch(self, pos, alpha, beta, ply):
         self.nodes += 1
-        if self.nodes & 1023 == 0:
+        if self.nodes & 255 == 0:
             self.check_limits()
         if ply > self.seldepth:
             self.seldepth = ply
@@ -1840,7 +1840,7 @@ class Searcher:
 
     def negamax(self, pos, depth, alpha, beta, ply, allow_null):
         self.nodes += 1
-        if self.nodes & 1023 == 0:
+        if self.nodes & 255 == 0:
             self.check_limits()
 
         in_check = pos.in_check()
@@ -2284,7 +2284,7 @@ class UCIEngine:
         self.searcher = Searcher()
         self.search_thread = None
         self.think_time = 0        # ThinkTime option (seconds); 0 = disabled
-        self.move_overhead = 0.05  # seconds reserved for I/O latency
+        self.move_overhead = 0.02  # seconds reserved for I/O latency
         self.eval_file = DEFAULT_EVALFILE  # EvalFile option
         self.use_nnue = True               # UseNNUE option
         self.eval_note_pending = False     # report eval choice at isready
@@ -2449,7 +2449,7 @@ class UCIEngine:
               flush=True)
         print("option name ThinkTime type spin default 0 min 0 max 3600",
               flush=True)
-        print("option name MoveOverhead type spin default 50 min 0 max 5000",
+        print("option name MoveOverhead type spin default 20 min 0 max 5000",
               flush=True)
         print("option name EvalFile type string default %s"
               % (DEFAULT_EVALFILE or "<empty>"), flush=True)
