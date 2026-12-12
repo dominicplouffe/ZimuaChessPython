@@ -477,11 +477,193 @@ Causes that need the engine's own score, depth or time are only reported
 for PGNs with move comments (tournament.py, cutechess, BanksiaGUI);
 match.py PGNs give the Stockfish-side analysis only.
 
+## Playing on Lichess (lichess_bot.py)
+
+`lichess_bot.py` connects Zimua to [lichess.org](https://lichess.org)
+through the [Bot API](https://lichess.org/api#tag/Bot): it accepts
+challenges that match its policy, plays each game with its own engine
+process (`ziuma.sh`, so PyPy when available) and logs every move. It uses
+only the Python standard library — run it with any `python3` (3.8+).
+
+### 1. Create a BOT account and token
+
+1. Register a **new** Lichess account for the bot. Bot accounts are
+   separate from your own: an account can only be upgraded while it has
+   **never played a game**, and the upgrade is **irreversible** (it can
+   never play as a human again).
+2. While logged in as the bot account, create a personal API token at
+   <https://lichess.org/account/oauth/token> with the scope
+   **`bot:play`** (add **`challenge:write`** if you want to send
+   challenges with `--challenge`).
+3. Put the token in a `.env` file in the repository (or the directory you
+   run from):
+
+   ```sh
+   echo 'LICHESS_API_TOKEN=lip_xxxxxxxxxxxxxxxx' > .env
+   chmod 600 .env
+   ```
+
+   `.env` is in `.gitignore` — never commit it. The token can also come
+   from the `LICHESS_API_TOKEN` environment variable (takes precedence)
+   or `--token-file PATH`. The bot never prints the token (the log shows
+   only its first four characters, `lip_...`).
+4. Upgrade the account once:
+
+   ```sh
+   python3 lichess_bot.py --upgrade-only   # asks you to type the username
+   ```
+
+   Without `--upgrade`, the bot refuses to play on a non-BOT account and
+   says why.
+
+### 2. Run it
+
+```sh
+python3 lichess_bot.py                                  # defaults
+python3 lichess_bot.py --option SyzygyPath=~/syzygy     # with tablebases
+python3 lichess_bot.py --min-base 60 --max-base 900 --no-bots --log-file bot.log
+python3 lichess_bot.py --challenge SomeUser --tc 3+2    # also send one challenge
+```
+
+`--option NAME=VALUE` (repeatable) sets UCI options, checked against the
+options the engine advertises (a typo stops the bot at startup — the
+engine is started once to check). `~` in values is expanded.
+`--move-overhead MS` (default 300) sets Zimua's `MoveOverhead` as a
+safety margin for network latency unless you set it via `--option`.
+
+**Challenge policy** (declined challenges get the matching Lichess
+reason): standard chess only (`--allow-from-position` also accepts
+custom-FEN games; other variants → `standard`); real-time clocks only
+(correspondence / unlimited → `timeControl`); base time
+`--min-base`..`--max-base` seconds (default 30..1800, `tooFast` /
+`tooSlow`), increment `--min-inc`..`--max-inc` (default 0..30);
+rated and casual (`--rated-only` / `--casual-only`); humans and bots
+(`--no-bots` → `noBot`, `--no-humans` → `onlyBot`). At most
+`--max-games` games at once (default **1**: Zimua uses a full CPU core
+and the default 512 MB hash per game); further challenges get `later`.
+`--max-total-games N` exits after N games.
+
+**In a game** the bot re-sends the full move list to the engine every
+move (`position startpos|fen ... moves ...`, then `go wtime btime winc
+binc` from the Lichess clocks, minus local processing lag), so it is
+robust to stream reconnects — the game stream is reopened automatically
+with backoff, and games that are already running when the bot starts
+(Lichess re-announces them) are resumed. One log line per move: move,
+depth, score, time used, nodes, clock.
+
+- **Draw offers**: accepted only when the engine's last score (its own
+  point of view) is within ±`--draw-accept-cp` (default 15 cp) **and**
+  the game is past move `--draw-after-move` (default 40); otherwise
+  declined. The bot never offers draws itself.
+- **Chat**: a greeting at the start (`--greeting`) and `gg` at the end
+  (`--goodbye`) in the player chat; `--no-chat` disables both.
+- **Opponent gone**: when Lichess reports the win can be claimed
+  (`claimWinInSeconds` counts down to 0), the bot claims victory.
+- **Engine problems**: if the engine cannot start, the game is aborted
+  (resigned if abort is no longer allowed); if it crashes or hangs
+  mid-game, the bot resigns and logs why — a game is never left without a
+  move.
+- **Lost or rejected move POSTs**: a move whose POST fails (network
+  error, HTTP 429) or is rejected is never searched again. The bot waits
+  for the next game state: if it shows the move was applied, or the game
+  ended meanwhile, play simply goes on (or the game is finished). Only if
+  the position stays unchanged with us to move is the same move posted
+  again (after 1 s, 2 s, ...); after 3 rejections (6 network failures)
+  on an unchanged position the bot resigns.
+- **Rate limits**: on HTTP 429 the bot waits 60 s before retrying, as
+  Lichess asks — except for move POSTs (our clock is running: retried
+  after a few seconds as above) and hard-stop resigns. Accepting and
+  declining challenges runs on its own thread, so a back-off there does
+  not delay running games. Streams reconnect with exponential backoff
+  (max 60 s).
+- **Security**: the token is only sent to the `--server` host (https
+  only; plain http just for localhost) and HTTP redirects are refused, so
+  it is never forwarded to another host.
+
+**Stopping**: Ctrl+C (or SIGTERM) once = decline new challenges, finish
+the running games (and games of challenges already accepted whose game
+has not started yet), then exit. Twice = resign the running games and
+exit immediately. The engine runs in its own process group, so the
+terminal's Ctrl+C reaches only `lichess_bot.py` and the engine keeps
+playing until the game is over.
+
+### Recommended time controls
+
+Zimua is a Python engine (~2-3 plies shallower than C engines at the same
+time), and each move also costs an HTTP round trip. Blitz and rapid with
+an increment suit it best, e.g. 3+2, 5+3, 10+5. Very fast games (bullet
+without increment, under ~1 minute) mostly test network latency; raise
+`--min-base` to 60 or more if it loses on time. Use PyPy (`pypy3` on the
+`PATH`; `ziuma.sh` picks it up) — measured +269 Elo over CPython.
+
+### Running it persistently
+
+```sh
+tmux new -s zimua 'python3 lichess_bot.py --log-file bot.log'   # or:
+nohup python3 lichess_bot.py --log-file bot.log > /dev/null 2>&1 &
+```
+
+As a systemd user service (`~/.config/systemd/user/zimua-lichess.service`):
+
+```ini
+[Unit]
+Description=Zimua Lichess bot
+After=network-online.target
+
+[Service]
+WorkingDirectory=%h/ZimuaChessPython
+ExecStart=/usr/bin/python3 %h/ZimuaChessPython/lichess_bot.py --log-file %h/ZimuaChessPython/bot.log
+Restart=on-failure
+RestartSec=30
+# SIGTERM = finish the current game, then exit; allow time for that.
+# KillMode=mixed: SIGTERM only to lichess_bot.py (the engine keeps
+# running until the game ends); everything is SIGKILLed at the timeout.
+KillMode=mixed
+TimeoutStopSec=1800
+
+[Install]
+WantedBy=default.target
+```
+
+`systemctl --user daemon-reload && systemctl --user enable --now
+zimua-lichess` (and `loginctl enable-linger $USER` to keep it running
+while logged out). The token comes from the `.env` in the working
+directory.
+
+**CPU note**: don't run `match.py`, `tournament.py` or other searches on
+the same machine while the bot plays — they compete for CPU, which
+weakens the bot's play and skews the measurements.
+
+### Lichess rules and API assumptions
+
+- Read the Bot API docs (<https://lichess.org/api#tag/Bot>) and the
+  Lichess terms of service before running it. What this client relies on:
+  only BOT-titled accounts may use the Bot API (the upgrade does that);
+  bots cannot use the lobby or create seeks, so they play only through
+  challenges (incoming, or sent with `--challenge`); bots can play both
+  humans and other bots. Lichess sets further limits of its own (for
+  example on which time controls or pairings bots may play rated) and
+  they may change — when Lichess refuses an action the bot logs the
+  error message it returned.
+- Assumptions this client makes about the API (tested only against a
+  local fake server, `tests_support/fake_lichess.py`): challenge time
+  controls are `timeControl.limit` / `.increment` in **seconds**; game
+  clocks (`wtime`, `btime`, `winc`, `binc`) are in **milliseconds**; the
+  challenge id equals the game id of the game it starts; a game's
+  `moves` are UCI, and king-takes-rook castling (`e1h1`) is converted to
+  `e1g1` before it goes to the engine; the event stream re-sends
+  `gameStart` for running games after a reconnect; `--challenge` sends
+  `clock.limit` in seconds (Lichess accepts only certain values: 0, 15,
+  30, 45, 60, 90 s or whole minutes).
+- Tests: `python3 tests_lichess.py` (no network, < 30 s; uses an instant
+  fake UCI engine, and python-chess as move referee when installed).
+
 ## Tests
 
 ```sh
 python tests.py           # full suite (~2-3 min)
 python tests.py --quick   # skips the deepest perft counts (~20 s)
+python3 tests_lichess.py  # lichess_bot.py against a local fake server (~20 s)
 ```
 
 The suite verifies:
