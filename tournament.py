@@ -42,7 +42,7 @@ except ImportError:
              "  .venv/bin/pip install -r requirements.txt\n"
              "then run with .venv/bin/python tournament.py ...")
 
-from match import OPENINGS
+from match import OPENINGS, WARMUP_FENS
 
 MATE_SCORE = 30000
 WIN_ADJ_SCORE, WIN_ADJ_PLIES = 700, 4
@@ -79,6 +79,7 @@ class Engine:
         self.lines = None
         self.last_score = None  # cp, side-to-move perspective
         self.last_info = {}     # latest UCI info: depth, score, nodes, pv, ...
+        self.games_since_start = 0
 
     def start(self):
         self.proc = subprocess.Popen(
@@ -224,14 +225,29 @@ class Engine:
             except Exception:
                 self.proc.kill()
 
-    def restart(self):
+    def warm_up(self, nodes):
+        """Identical node-limited searches on WARMUP_FENS (see match.py):
+        every process compiles from the same positions, so long-lived
+        engine processes do not drift to different speeds."""
+        self.games_since_start = 0
+        if not nodes:
+            return
+        for fen in WARMUP_FENS:
+            self.send("position fen " + fen)
+            self.send("go nodes %d" % nodes)
+            self.wait_for("bestmove", nodes / 1000.0 + 30)
+        self.new_game()
+
+    def restart(self, warmup_nodes=0):
         self.quit()
         self.start()
+        self.warm_up(warmup_nodes)
 
 
 # ---------------------------------------------------------------------------
 # Game play
 # ---------------------------------------------------------------------------
+
 
 def _opening_names():
     """Opening names, read from the comments beside match.py's book lines."""
@@ -632,6 +648,7 @@ def worker(cfg, out_dir, games):
                 for other in engines.values():
                     other.quit()
                 os._exit(1)
+            eng.warm_up(cfg.get("warmup_nodes", 0))
             engines[e["name"]] = eng
         done_ids = {g["id"] for g in games}
         for gid, (wi, bi, opening) in enumerate(schedule):
@@ -639,6 +656,14 @@ def worker(cfg, out_dir, games):
                 continue
             white = engines[cfg["engines"][wi]["name"]]
             black = engines[cfg["engines"][bi]["name"]]
+            # Long-lived processes settle at different JIT-dependent speeds;
+            # restart each engine every N of its games (with the identical
+            # warm-up) so no engine keeps a lucky or unlucky process.
+            every = cfg.get("restart_every", 0)
+            for eng in (white, black):
+                if every and eng.games_since_start >= every:
+                    eng.restart(cfg.get("warmup_nodes", 0))
+                eng.games_since_start += 1
             upcoming = []
             for uid in range(gid + 1, len(schedule)):
                 if uid in done_ids:
@@ -810,6 +835,12 @@ def main():
                     help="optional hard cap per move, seconds (0 = off; "
                          "enforced via UCI stop)")
     ap.add_argument("--max-plies", type=int, default=350)
+    ap.add_argument("--restart-every", type=int, default=10,
+                    help="restart each engine after every N of its games "
+                         "(default 10; 0 = never), with the warm-up below")
+    ap.add_argument("--warmup-nodes", type=int, default=20000,
+                    help="node budget per position of the identical warm-up "
+                         "after every engine start (default 20000; 0 = off)")
     ap.add_argument("--no-adjudication", action="store_true",
                     help="disable all adjudication (win/draw by engine "
                          "score agreement and the max-game-length cap); "
@@ -858,6 +889,8 @@ def main():
         "iterations": args.iterations, "base_time": args.base_time,
         "increment": args.increment, "move_cap": args.move_cap,
         "max_plies": args.max_plies, "book_seed": args.book_seed,
+        "restart_every": args.restart_every,
+        "warmup_nodes": args.warmup_nodes,
         "order_seed": order_seed, "adjudicate": not args.no_adjudication,
     }
 
