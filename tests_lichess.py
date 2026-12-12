@@ -9,6 +9,7 @@ that plays the first legal move).  Moves are refereed with python-chess
 when installed, otherwise with Zimua's own move generator.
 """
 
+import json
 import io
 import os
 import shlex
@@ -23,7 +24,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
 import lichess_bot as lb  # noqa: E402
-from tests_support.chessutil import BACKEND  # noqa: E402
+from tests_support.chessutil import BACKEND, legal_moves  # noqa: E402
+from tests_support.fake_explorer import FakeExplorer  # noqa: E402
 from tests_support.fake_lichess import FakeLichess, FakeGame  # noqa: E402
 
 FAKE_ENGINE = os.path.join(HERE, "tests_support", "fake_uci_engine.py")
@@ -731,7 +733,10 @@ def test_help_mentions_flags():
                  "--mm-rating-range", "--mm-idle", "--mm-timeout",
                  "--mm-decline-cooldown", "--mm-avoid-repeat",
                  "--mm-allow-repeat", "--mm-block", "--mm-max-online",
-                 "--mm-max-per-hour"):
+                 "--mm-max-per-hour", "--book", "--book-max-ply",
+                 "--book-min-games", "--book-pick", "--book-speeds",
+                 "--book-ratings", "--book-timeout", "--book-min-clock",
+                 "--explorer-server"):
         check(flag in h, "help has " + flag)
 
 
@@ -1353,14 +1358,502 @@ def test_mm_backoff_and_hourly_cap():
         srv.close()
 
 
+# ---------------------------------------------------------------------------
+# opening book (--book) against tests_support/fake_explorer.py
+
+def _alt_book(games=500):
+    """Explorer answer: the LAST legal move (the fake engine and the fake
+    opponent play the first), so book moves are recognisable."""
+    def responder(db, moves):
+        legal = legal_moves("startpos", moves)
+        return [(legal[-1], games)] if legal else []
+    return responder
+
+
+def _book_args(ex, *extra):
+    return ["--book", "masters", "--explorer-server", ex.url] + list(extra)
+
+
+def _bot_plies(game):
+    """[(ply, move)] of the bot's moves."""
+    first = 0 if game.bot_color == "white" else 1
+    return [(p, game.moves[p]) for p in range(first, len(game.moves), 2)]
+
+
+def _is_book_move(game, ply):
+    legal = legal_moves("startpos", game.moves[:ply])
+    return game.moves[ply] == legal[-1] and legal[-1] != legal[0]
+
+
+def test_book_white_and_black_then_engine():
+    for color, end in (("white", 12), ("black", 11)):
+        ex = FakeExplorer(_alt_book())
+        try:
+            g = FakeGame("book" + color[0] + "001", color, end_ply=end)
+            srv, run, code = _play(g, _book_args(ex, "--book-max-ply", "6"))
+            _check_clean_game(srv, run, g, code, 6 if color == "white"
+                              else 5)
+            for p, _ in _bot_plies(g):
+                check(_is_book_move(g, p) == (p < 6), "%s ply %d: %s"
+                      % (color, p, g.moves), run)
+            book_plies = [p for p, _ in _bot_plies(g) if p < 6]
+            check(ex.plays() == [",".join(g.moves[:p]) for p in book_plies],
+                  "explorer queries %s" % ex.plays(), run)
+            check(all(r["db"] == "masters" and r["auth"] is None and
+                      r["query"].get("topGames") == "0"
+                      for r in ex.requests), "anonymous masters queries",
+                  run)
+            t = run.text()
+            check(t.count("  book: ") == 3 and "masters, 500 games, weighted"
+                  in t and t.count("depth 1") == len(_bot_plies(g)) - 3,
+                  "book/engine log lines", run)
+            check("ply limit 6" in t, "left at the ply limit", run)
+        finally:
+            ex.close()
+
+
+def test_book_lichess_db_params():
+    ex = FakeExplorer(_alt_book())
+    try:
+        g = FakeGame("bookl001", "white", end_ply=4)
+        srv, run, code = _play(g, ["--book", "lichess", "--explorer-server",
+                                   ex.url, "--book-speeds", "rapid,blitz",
+                                   "--book-ratings", "2200"])
+        _check_clean_game(srv, run, g, code, 2)
+        q = ex.requests[0]["query"]
+        check(ex.requests[0]["db"] == "lichess" and q["speeds"] ==
+              "rapid,blitz" and q["ratings"] == "2200" and
+              q["variant"] == "standard" and q["recentGames"] == "0",
+              "lichess query %s" % q, run)
+        check(_is_book_move(g, 0) and _is_book_move(g, 2), "book moves",
+              run)
+    finally:
+        ex.close()
+
+
+def test_book_min_games_leaves_book():
+    ex = FakeExplorer(_alt_book(games=10))
+    try:
+        g = FakeGame("bookm001", "white", end_ply=8)
+        srv, run, code = _play(g, _book_args(ex))
+        _check_clean_game(srv, run, g, code, 4)
+        check(len(ex.requests) == 1, "one query, then out of book: %s"
+              % ex.plays(), run)
+        check(not any(_is_book_move(g, p) for p, _ in _bot_plies(g)),
+              "engine moves only", run)
+        check("no explorer move with at least 50 games" in run.text(),
+              "log", run)
+    finally:
+        ex.close()
+    # the threshold is a flag
+    ex = FakeExplorer(_alt_book(games=10))
+    try:
+        g = FakeGame("bookm002", "white", end_ply=4)
+        srv, run, code = _play(g, _book_args(ex, "--book-min-games", "10"))
+        _check_clean_game(srv, run, g, code, 2)
+        check(_is_book_move(g, 0), "10 games are enough now", run)
+    finally:
+        ex.close()
+
+
+def test_book_pick_weighted_and_best():
+    import random
+    e = FakeExplorer.entry
+    data = {"moves": [e("d2d4", 300), e("e2e4", 600), e("c2c4", 100),
+                      e("g1f3", 5), {"uci": 7}, "junk",
+                      {"uci": "b2b3", "white": "x"}]}
+    cands = lb.book_candidates(data, 50)
+    check(cands == [("e2e4", 600), ("d2d4", 300), ("c2c4", 100)],
+          "candidates %s" % cands)
+    check(lb.book_candidates({}, 50) == [] and
+          lb.pick_book_move([], "best", random.Random(1)) is None, "empty")
+    check(lb.pick_book_move(cands, "best", random.Random(1)) ==
+          ("e2e4", 600), "best = most played")
+    counts = {}
+    rng = random.Random(7)
+    for _ in range(4000):
+        m = lb.pick_book_move(cands, "weighted", rng)[0]
+        counts[m] = counts.get(m, 0) + 1
+    for m, want in (("e2e4", 0.6), ("d2d4", 0.3), ("c2c4", 0.1)):
+        check(abs(counts[m] / 4000.0 - want) < 0.04, "weighted %s" % counts)
+    seq = [lb.pick_book_move(cands, "weighted", random.Random(3))
+           for _ in range(2)]
+    check(seq[0] == seq[1], "seeded rng is deterministic")
+    # integration: --book-pick best plays the most played move
+    ex = FakeExplorer(lambda db, moves: [
+        (m, 100 + i) for i, m in enumerate(legal_moves("startpos", moves))])
+    try:
+        g = FakeGame("bookp001", "white", end_ply=4)
+        srv, run, code = _play(g, _book_args(ex, "--book-pick", "best"))
+        _check_clean_game(srv, run, g, code, 2)
+        check(_is_book_move(g, 0) and _is_book_move(g, 2) and
+              "best)" in run.text(), "best pick", run)
+    finally:
+        ex.close()
+
+
+def test_book_timeout_and_errors_fall_back():
+    ex = FakeExplorer(_alt_book())
+    ex.delay = 0.6
+    try:
+        g = FakeGame("bookt001", "white", end_ply=12)
+        t = time.time()
+        srv, run, code = _play(g, _book_args(ex, "--book-timeout", "0.2"))
+        _check_clean_game(srv, run, g, code, 6)
+        check(len(ex.requests) == 3, "3 lookups, then out of the book: %s"
+              % ex.plays(), run)
+        check(not any(_is_book_move(g, p) for p, _ in _bot_plies(g)),
+              "engine moves", run)
+        check("3 failed lookups in a row" in run.text(), "log", run)
+        check(time.time() - t < 10, "timeouts bounded", run)
+    finally:
+        ex.close()
+    # one malformed answer: engine for that move, then the book again
+    ex = FakeExplorer(_alt_book())
+    ex.malformed = 1
+    try:
+        g = FakeGame("booke001", "white", end_ply=6)
+        srv, run, code = _play(g, _book_args(ex))
+        _check_clean_game(srv, run, g, code, 3)
+        check([_is_book_move(g, p) for p, _ in _bot_plies(g)] ==
+              [False, True, True], "engine, book, book: %s" % g.moves, run)
+        check("malformed JSON" in run.text(), "log", run)
+    finally:
+        ex.close()
+
+
+def test_book_rate_limit_backoff():
+    ex = FakeExplorer(_alt_book())
+    ex.rate_limit = 1
+    try:
+        g = FakeGame("bookr001", "white", end_ply=10)
+        srv, run, code = _play(g, _book_args(ex))   # default 60 s pause
+        _check_clean_game(srv, run, g, code, 5)
+        check(len(ex.requests) == 1, "no lookups during the back-off: %s"
+              % ex.plays(), run)
+        check("rate limit (HTTP 429)" in run.text(), "log", run)
+    finally:
+        ex.close()
+    ex = FakeExplorer(_alt_book())
+    ex.rate_limit = 1
+    try:
+        g = FakeGame("bookr002", "white", end_ply=14, opponent_delay=0.15)
+        with mm_consts(BOOK_MIN_429_PAUSE=0.0):
+            srv, run, code = _play(g, _book_args(
+                ex, "--book-rate-limit-wait", "0.4"))
+        _check_clean_game(srv, run, g, code, 7)
+        times = [r["time"] for r in ex.requests]
+        check(len(times) >= 2 and times[1] - times[0] >= 0.4,
+              "resumed after the pause: %s" % times, run)
+        flags = [_is_book_move(g, p) for p, _ in _bot_plies(g)]
+        check(not flags[0] and any(flags), "engine first, book later: %s"
+              % flags, run)
+    finally:
+        ex.close()
+
+
+def test_book_rate_limit_floor():
+    # the hidden test flag cannot shorten the 60 s back-off
+    ex = FakeExplorer(_alt_book())
+    ex.rate_limit = 1
+    try:
+        g = FakeGame("bookr003", "white", end_ply=8, opponent_delay=0.1)
+        srv, run, code = _play(g, _book_args(
+            ex, "--book-rate-limit-wait", "0"))
+        _check_clean_game(srv, run, g, code, 4)
+        check(len(ex.requests) == 1, "still paused: %s" % ex.plays(), run)
+        check("no book lookups for 60s" in run.text(), "log", run)
+    finally:
+        ex.close()
+
+
+def test_book_login_retries_with_token_and_remembers():
+    for use_403 in (False, True):
+        srv = FakeLichess()
+        ex = FakeExplorer(_alt_book(), require_token=srv.token)
+        ex.auth_403 = use_403
+        try:
+            g = FakeGame("booka%03d" % use_403, "white", end_ply=8)
+            srv, run, code = _play(g, _book_args(ex), srv=srv)
+            _check_clean_game(srv, run, g, code, 4)
+            auths = [r["auth"] for r in ex.requests]
+            check(auths == [None] + ["Bearer " + srv.token] * 4,
+                  "one anonymous try, then always the token (%d)"
+                  % len(auths), run)
+            check(all(_is_book_move(g, p) for p, _ in _bot_plies(g)),
+                  "book moves", run)
+            check("requires a login" in run.text(), "log", run)
+        finally:
+            ex.close()
+
+
+def test_book_token_only_to_allowed_hosts():
+    ok = ("https://explorer.lichess.ovh", "https://explorer.lichess.ovh/",
+          "https://EXPLORER.lichess.ovh:443", "http://127.0.0.1:8080",
+          "http://localhost:9", "https://localhost")
+    bad = ("http://explorer.lichess.ovh", "https://explorer.lichess.ovh:8443",
+           "https://explorer.lichess.ovh.evil.example", "https://evil.example",
+           "https://lichess.org", "https://user@explorer.lichess.ovh",
+           "https://explorer.lichess.ovh:x", "ftp://localhost",
+           "http://127.0.0.2:80")
+    for u in ok:
+        check(lb.explorer_token_allowed(u), "allowed " + u)
+    for u in bad:
+        check(not lb.explorer_token_allowed(u), "refused " + u)
+    token = "lip_SECRET_explorer_123"
+    # an explorer that wants a login on a host the token may not go to
+    try:
+        ex = FakeExplorer(_alt_book(), require_token=token, host="127.0.0.2")
+    except OSError:
+        ex = None   # no 127.0.0.2 on this system: unit checks only
+    if ex:
+        out = io.StringIO()
+        try:
+            e = lb.Explorer(ex.url, token, lb.Log(out, secrets=[token]))
+            for _ in range(2):
+                try:
+                    e.lookup(lb.Explorer.path_for("masters", []))
+                    raise AssertionError("lookup succeeded")
+                except lb.BookUnavailable as err:
+                    check(err.kind == "disabled", "disabled: %s" % err)
+            check([r["auth"] for r in ex.requests] == [None],
+                  "token not sent: %s" % len(ex.requests))
+            check("disabled for this session" in out.getvalue() and
+                  token not in out.getvalue(), out.getvalue())
+        finally:
+            ex.close()
+    # redirects are refused: the token never follows one
+    other = FakeExplorer(_alt_book())
+    red = FakeExplorer(_alt_book())
+    red.redirect_to = other.url + "/masters?play="
+    out = io.StringIO()
+    try:
+        e = lb.Explorer(red.url, token, lb.Log(out, secrets=[token]))
+        e.use_token = True
+        try:
+            e.lookup(lb.Explorer.path_for("masters", []))
+            raise AssertionError("redirect followed")
+        except lb.BookUnavailable as err:
+            check(err.kind == "error" and "redirect" in str(err), str(err))
+        check(other.requests == [], "nothing reached the redirect target")
+        check(token not in out.getvalue(), "token logged")
+    finally:
+        other.close()
+        red.close()
+    # in a real game against a non-allowed explorer: engine plays, no token
+    srv = FakeLichess()
+    ex = FakeExplorer(_alt_book(), require_token=srv.token)
+    try:
+        g = FakeGame("bookx001", "white", end_ply=6)
+        real = lb.explorer_token_allowed
+        lb.explorer_token_allowed = lambda url: False   # pretend: not ours
+        try:
+            srv, run, code = _play(g, _book_args(ex), srv=srv)
+        finally:
+            lb.explorer_token_allowed = real
+        _check_clean_game(srv, run, g, code, 3)
+        check([r["auth"] for r in ex.requests] == [None],
+              "one anonymous request only: %s" % len(ex.requests), run)
+        check("leaving the opening book" in run.text(), "log", run)
+    finally:
+        ex.close()
+
+
+def test_book_skipped_from_position_and_low_clock():
+    ex = FakeExplorer(_alt_book())
+    try:
+        fen = "4k3/8/8/8/8/8/4P3/4K3 w - - 0 45"
+        g = FakeGame("bookf001", "white", initial_fen=fen, end_ply=4)
+        srv, run, code = _play(g, _book_args(ex))
+        _check_clean_game(srv, run, g, code, 2)
+        check(ex.requests == [], "no lookups for fromPosition", run)
+        g = FakeGame("bookc001", "white", end_ply=6, clock=(15000, 0))
+        srv, run, code = _play(g, _book_args(ex))
+        _check_clean_game(srv, run, g, code, 3)
+        check(ex.requests == [], "no lookups with 15 s on the clock", run)
+        check("clock below 20s" in run.text(), "log", run)
+    finally:
+        ex.close()
+
+
+def test_book_illegal_move_ignored():
+    ex = FakeExplorer(lambda db, moves: [("e2e5", 900)])
+    try:
+        g = FakeGame("booki001", "white", end_ply=10)
+        srv, run, code = _play(g, _book_args(ex))
+        _check_clean_game(srv, run, g, code, 5)   # no illegal POST
+        check(len(ex.requests) == 3 and "is not legal here" in run.text(),
+              "illegal book move ignored 3 times, then out", run)
+    finally:
+        ex.close()
+    # king-takes-rook castling from the explorer is normalised
+    b = lb.MiniBoard()
+    for m in "e2e4 e7e5 g1f3 b8c6 f1c4 g8f6".split():
+        b.push(m)
+    check(b.normalize("e1h1") == "e1g1" and "e1g1" in b.legal_moves() and
+          b.normalize("e2e4") == "e2e4", "normalize")
+
+
+def test_book_cache_across_games():
+    ex = FakeExplorer(_alt_book())
+    srv = FakeLichess()
+    try:
+        g1 = FakeGame("bookh001", "white", end_ply=8)
+        g2 = FakeGame("bookh002", "white", end_ply=8)
+        srv.add_game(g1)
+        run = Run(srv, ["--max-total-games", "2"] + _book_args(
+            ex, "--book-max-ply", "6"))
+        run.wait(lambda: g1.status != "started", what="game 1")
+        srv.add_game(g2)
+        code = run.join(20)
+        check(code == 0 and not srv.errors, "clean %s" % srv.errors, run)
+        check(g1.moves == g2.moves, "same game twice", run)
+        check(len(ex.requests) == 3 and run.bot.book.cache_hits == 3,
+              "second game from the cache: %d requests, %d hits"
+              % (len(ex.requests), run.bot.book.cache_hits), run)
+        check(run.text().count("  book: ") == 6, "6 book moves", run)
+    finally:
+        ex.close()
+        srv.close()
+
+
+def test_book_draw_offer_declined():
+    ex = FakeExplorer(_alt_book())
+    try:
+        # these settings would accept any draw with a known score
+        g = FakeGame("bookd001", "white", end_ply=8, draw_offer_at=2)
+        srv, run, code = _play(g, _book_args(
+            ex, "--draw-after-move", "0", "--draw-accept-cp", "100000"),
+            engine="--score 0")
+        _check_clean_game(srv, run, g, code, 4)
+        check(len(srv.posts("/api/bot/game/bookd001/draw/no")) == 1 and
+              not srv.posts("/api/bot/game/bookd001/draw/yes"),
+              "declined while in book", run)
+        check("our last score ?" in run.text(), "unknown score logged", run)
+    finally:
+        ex.close()
+
+
+def test_book_non_finite_counts():
+    # json.loads turns Infinity / 1e999 into float('inf'): such entries
+    # are skipped (no OverflowError, no resignation)
+    data = json.loads('{"moves": [{"uci": "e2e4", "white": 1e999, '
+                      '"draws": 0, "black": 0}, {"uci": "d2d4", "white": '
+                      'Infinity, "draws": 1, "black": 1}, {"uci": "c2c4", '
+                      '"white": true, "draws": 100, "black": 2.5}, '
+                      '{"uci": "g1f3", "white": 40, "draws": 30, '
+                      '"black": 30}]}')
+    got = lb.book_candidates(data, 1)
+    check(got == [("g1f3", 100)], "candidates %s" % got)
+    bad = {"white": 1, "draws": 1, "black": 1, "moves": [
+        {"uci": "e2e4", "white": float("inf"), "draws": 0, "black": 0}]}
+    ex = FakeExplorer(lambda db, moves: bad)
+    try:
+        g = FakeGame("binf0001", "white", end_ply=6)
+        srv, run, code = _play(g, _book_args(ex, "--book-min-games", "1"))
+        _check_clean_game(srv, run, g, code, 3)
+        check("internal error" not in run.text() and
+              "resigning" not in run.text() and
+              "Zimua won" in run.text(), "no resignation", run)
+        check(not any(_is_book_move(g, p) for p, _ in _bot_plies(g)),
+              "engine moves", run)
+        check("no explorer move with at least 1 games" in run.text(),
+              "left the book", run)
+    finally:
+        ex.close()
+
+
+def test_book_lookup_deadline():
+    # a server that keeps the connection busy (one header line / body byte
+    # at a time) costs at most --book-timeout per move, not the whole
+    # trickle
+    for mode in ("trickle_headers", "trickle_body"):
+        ex = FakeExplorer(_alt_book())
+        setattr(ex, mode, 0.1)
+        try:
+            g = FakeGame("bookd%s" % mode[8], "white", end_ply=8)
+            t = time.time()
+            srv, run, code = _play(g, _book_args(ex, "--book-timeout",
+                                                 "0.3"))
+            took = time.time() - t
+            _check_clean_game(srv, run, g, code, 4)
+            check(len(ex.requests) == 3, "%s: 3 lookups, then out of the "
+                  "book: %s" % (mode, ex.plays()), run)
+            check(not any(_is_book_move(g, p) for p, _ in _bot_plies(g)),
+                  "engine moves", run)
+            check("no answer within 0.3s" in run.text() and
+                  "3 failed lookups in a row" in run.text(), "log", run)
+            check(took < 3.5, "%s: game took %.1fs" % (mode, took), run)
+        finally:
+            ex.close()
+    # the login retry shares the deadline with the anonymous attempt
+    srv = FakeLichess()
+    ex = FakeExplorer(_alt_book(), require_token=srv.token)
+    ex.delay = 0.6
+    try:
+        # (the opponent waits until the late answer to the first lookup
+        # has arrived and the token decision is made)
+        g = FakeGame("bookd003", "white", end_ply=6, opponent_delay=0.6)
+        srv, run, code = _play(g, _book_args(ex, "--book-timeout", "0.9"),
+                               srv=srv)
+        _check_clean_game(srv, run, g, code, 3)
+        flags = [_is_book_move(g, p) for p, _ in _bot_plies(g)]
+        check(flags == [False, True, True], "engine (anonymous try + retry "
+              "too slow), then book with the token: %s" % flags, run)
+        check(run.text().count("no answer within 0.9s") == 1, "log", run)
+    finally:
+        ex.close()
+
+
+def test_book_args_validation():
+    srv = FakeLichess()
+    try:
+        for bad in (["--book-speeds", "blitz,hyper"],
+                    ["--book-ratings", "2100"],
+                    ["--explorer-server", "http://explorer.example"],
+                    ["--book-timeout", "0"], ["--book-max-ply", "-1"]):
+            run = Run(srv, ["--book", "masters"] + bad)
+            check(run.join() == 2 and "error:" in run.text(),
+                  "rejected %s" % bad, run)
+        check(not srv.requests, "nothing sent")
+    finally:
+        srv.close()
+
+
+def test_miniboard_legal_moves():
+    import random
+    rng = random.Random(11)
+    fens = ["startpos",
+            "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq "
+            "- 0 1", "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1"]
+    for i in range(6):
+        fen = fens[i % len(fens)]
+        b = lb.MiniBoard(lb.START_FEN if fen == "startpos" else fen)
+        moves = []
+        for _ in range(40):
+            want = sorted(legal_moves(fen, moves))
+            got = sorted(b.legal_moves())
+            check(want == got, "%s %s: %s" % (fen, moves,
+                                              set(want) ^ set(got)))
+            if not want:
+                break
+            m = rng.choice(want)
+            moves.append(m)
+            b.push(m)
+
+
 TESTS = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
 
 
 def main():
+    # optional arguments: run only the tests whose name contains one
+    only = sys.argv[1:]
+    tests = [t for t in TESTS
+             if not only or any(o in t.__name__ for o in only)]
     t0 = time.time()
     print("lichess_bot tests (move referee: %s)" % BACKEND)
     failed = 0
-    for fn in TESTS:
+    for fn in tests:
         t = time.time()
         try:
             fn()
@@ -1369,7 +1862,7 @@ def main():
             failed += 1
             print("  FAIL  %s" % fn.__name__)
             traceback.print_exc()
-    print("%d/%d passed in %.1fs" % (len(TESTS) - failed, len(TESTS),
+    print("%d/%d passed in %.1fs" % (len(tests) - failed, len(tests),
                                      time.time() - t0))
     return 1 if failed else 0
 
