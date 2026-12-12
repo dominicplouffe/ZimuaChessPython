@@ -10,6 +10,13 @@ present, otherwise a deterministic random test net written to a temp file
 (so the NNUE code paths are always exercised).  NNUE-specific tests always
 use the random test net.
 
+Syzygy tablebase tests run only when python-chess is importable and
+ZIMUA_SYZYGY_TEST_PATH names a directory of Syzygy tables (they need at
+least KQvK, KRvK, KBNvK, KRvKB and KPvKP, .rtbw + .rtbz):
+
+      ZIMUA_SYZYGY_TEST_PATH=/path/to/syzygy python tests.py --syzygy
+                                 (--syzygy: only the tablebase tests)
+
 Perft compares the number of legal move paths from standard test positions
 against published reference counts; a single wrong number means a move
 generation / make / unmake bug.
@@ -28,6 +35,7 @@ from main import (Position, Searcher, perft, move_to_uci, START_FEN,
                   PASSED_MG, PASSED_EG)
 
 QUICK = "--quick" in sys.argv
+SYZYGY_ONLY = "--syzygy" in sys.argv
 
 # (name, fen, {depth: expected_nodes})
 # Reference counts from the Chess Programming Wiki perft results pages.
@@ -428,6 +436,374 @@ def test_uci():
     finally:
         if proc.poll() is None:
             proc.kill()
+
+# ---------------------------------------------------------------------------
+# Syzygy tablebases
+# ---------------------------------------------------------------------------
+
+def engine_move(pos, uci):
+    for m in pos.gen_legal():
+        if move_to_uci(m) == uci:
+            return m
+    raise ValueError("no legal move %s in %s" % (uci, pos.to_fen()))
+
+
+def tb_outcome(ref, board):
+    """50-move-aware result for the side to move of a python-chess board:
+    2 win, 0 draw (incl. cursed / blessed), -2 loss; plus the raw DTZ."""
+    if board.is_checkmate():
+        return -2, -1
+    dtz = ref.probe_dtz(board)
+    if dtz > 0:
+        return (2 if dtz + board.halfmove_clock <= 100 else 0), dtz
+    if dtz < 0:
+        return (-2 if -dtz + board.halfmove_clock <= 100 else 0), dtz
+    return 0, 0
+
+
+def tb_best_move(ref, board):
+    """python-chess's tablebase-perfect move: the best 50-move-aware
+    result, then (winning) the fastest or (not winning) the slowest
+    progress for the opponent."""
+    best = None
+    for move in board.legal_moves:
+        board.push(move)
+        if board.is_checkmate():
+            key = (-3, 0)
+        else:
+            v, dtz = tb_outcome(ref, board)
+            key = (v, -dtz)   # opponent's view: lower is better for us
+        board.pop()
+        if best is None or key < best[0]:
+            best = (key, move)
+    return best[1]
+
+
+def tb_playout(searcher, ref, fen, max_plies=200, depth=4, check=None):
+    """Zimua (the side to move in `fen`) against python-chess's
+    tablebase-perfect play.  Returns (result string, plies)."""
+    import chess
+    board = chess.Board(fen)
+    pos = Position(fen)
+    zimua = board.turn
+    plies = 0
+    while not board.is_game_over(claim_draw=True) and plies < max_plies:
+        if board.turn == zimua:
+            m, _ = searcher.search(pos, max_depth=depth, info=False)
+            uci = move_to_uci(m)
+        else:
+            uci = tb_best_move(ref, board).uci()
+        board.push_uci(uci)
+        pos.make(engine_move(pos, uci))
+        plies += 1
+        if check is not None and board.turn != zimua \
+                and not board.is_game_over():
+            check(board)
+    return board.result(claim_draw=True), plies
+
+
+SYZYGY_NEEDED = ("KQvK", "KRvK", "KBNvK", "KRvKB", "KPvKP")
+
+
+def test_syzygy():
+    print("syzygy tablebases:")
+    path = os.environ.get("ZIMUA_SYZYGY_TEST_PATH", "")
+    if not path:
+        print("  (skipped: set ZIMUA_SYZYGY_TEST_PATH to a directory with "
+              "Syzygy tables to run these tests)")
+        return
+    module, err = engine.import_chess_syzygy()
+    if module is None:
+        print("  (skipped: %s)" % err)
+        return
+    missing = [t for t in SYZYGY_NEEDED for ext in (".rtbw", ".rtbz")
+               if not any(os.path.isfile(os.path.join(d, t + ext))
+                          for d in path.split(os.pathsep))]
+    if missing:
+        print("  (skipped: tables missing from ZIMUA_SYZYGY_TEST_PATH: %s)"
+              % ", ".join(sorted(set(missing))))
+        return
+    import chess
+    tb = engine.Syzygy(path, module)
+    ref = module.open_tablebase(path.split(os.pathsep)[0])
+    for d in path.split(os.pathsep)[1:]:
+        ref.add_directory(d)
+    TB_WIN = engine.TB_WIN
+    INF = engine.INF
+    check("opens the tables", tb.wdl_count >= 5 and tb.max_pieces >= 4,
+          tb.describe())
+    check("bitboard Board conversion verified", tb.fast_board)
+    for fen in ("8/8/2k5/8/2Pp4/8/3R4/2K5 b - c3 0 1",
+                "8/8/8/8/8/2k5/8/K2Q4 w - - 13 40"):
+        b = tb.board(Position(fen))
+        ref_b = chess.Board(fen)
+        check("Board conversion %s" % fen, b.fen() == ref_b.fen()
+              and b.ep_square == ref_b.ep_square and b.is_valid(), b.fen())
+
+    # Root: won positions are converted against perfect defence within
+    # the 50-move rule (DTZ play, no search needed).
+    s = Searcher()
+    s.set_tablebase(tb)
+    wins = [
+        ("KQvK", "8/8/8/4k3/8/8/8/KQ6 w - - 0 1"),
+        ("KQvK", "8/8/8/8/3K4/8/8/6qk b - - 0 1"),
+        ("KQvK", "1k6/8/8/8/8/8/6Q1/7K w - - 0 1"),
+        ("KRvK", "8/8/8/3k4/8/8/8/R6K w - - 0 1"),
+        ("KRvK", "4k3/8/8/8/8/8/8/R3K3 w - - 0 1"),
+        ("KRvK", "8/8/8/8/2K5/8/2k5/7r b - - 0 1"),
+        ("KBNvK", "8/8/8/4k3/8/8/8/KBN5 w - - 0 1"),
+        ("KBNvK", "k7/8/8/8/8/8/8/4KBN1 w - - 0 1"),
+        ("KBNvK", "8/8/3k4/8/8/2NB4/8/6K1 w - - 0 1"),
+    ]
+    for name, fen in wins:
+        t0 = time.time()
+        res, plies = tb_playout(s, ref, fen)
+        want = "1-0" if " w " in fen else "0-1"
+        check("%s win converted: %s" % (name, fen), res == want,
+              "%s in %d plies, %.1fs" % (res, plies, time.time() - t0))
+
+    # A won root position is played straight from the tables.
+    pos = Position("8/8/8/4k3/8/8/8/KQ6 w - - 0 1")
+    m, score = s.search(pos, max_depth=20, info=False)
+    check("root TB win: no search, TB score",
+          s.nodes == 0 and TB_WIN - 100 < score <= TB_WIN,
+          "%s score %d nodes %d" % (move_to_uci(m), score, s.nodes))
+    pos = Position("7k/8/6K1/8/8/8/8/Q7 w - - 0 1")
+    m, score = s.search(pos, max_depth=20, info=False)
+    check("root TB win: mate in one played", move_to_uci(m) == "a1a8"
+          and score == engine.MATE - 1, "%s %d" % (move_to_uci(m), score))
+    # Lost root: longest resistance, TB loss score.
+    pos = Position("8/8/8/4k3/8/8/8/KQ6 b - - 0 1")
+    m, score = s.search(pos, max_depth=3, info=False)
+    check("root TB loss: TB loss score", -TB_WIN <= score < -TB_WIN + 100,
+          "%s %d" % (move_to_uci(m), score))
+    # 50-move rule: a KBNvK win that needs more plies than the clock
+    # leaves is a draw ("cursed win") and must be scored as one.
+    fen = "8/8/8/4k3/8/8/8/KBN5 w - - %d 60"
+    dtz = ref.probe_dtz(chess.Board(fen % 0))
+    pos = Position(fen % (100 - dtz + 6))
+    m, score = s.search(pos, max_depth=3, info=False)
+    check("root cursed win scored as a draw", score == 0 and s.nodes > 0,
+          "dtz %d, halfmove %d: %s %d" % (dtz, 100 - dtz + 6,
+                                           move_to_uci(m), score))
+
+    # Drawn positions: Zimua never lets python-chess's perfect play win.
+    def no_win_for_opponent(board, label):
+        def f(b):
+            v, dtz = tb_outcome(ref, b)
+            if v == 2:
+                failures_here.append("%s (dtz %d)" % (b.fen(), dtz))
+        return f
+    draws = [
+        ("KRvKB defending", "8/8/3k4/8/1b6/4K3/8/7R b - - 0 1"),
+        ("KRvKB defending", "8/8/8/8/2k5/4b3/2K5/7R b - - 0 1"),
+        ("KRvKB attacking", "8/8/4k3/8/8/2b1K3/8/4R3 w - - 0 1"),
+        ("KPvKP", "8/8/4k3/4p3/4P3/4K3/8/8 w - - 0 1"),
+        ("KPvKP", "8/5k2/8/2p5/2P5/8/5K2/8 b - - 0 1"),
+    ]
+    for name, fen in draws:
+        b0 = chess.Board(fen)
+        assert ref.probe_wdl(b0) == 0, fen
+        failures_here = []
+        t0 = time.time()
+        res, plies = tb_playout(s, ref, fen, max_plies=30, depth=3,
+                                check=no_win_for_opponent(b0, name))
+        check("%s holds the draw: %s" % (name, fen), not failures_here,
+              "%d plies, %.1fs %s" % (plies, time.time() - t0,
+                                      failures_here[:1]))
+    pos = Position("8/8/4k3/8/8/2b1K3/8/4R3 w - - 0 1")
+    m, score = s.search(pos, max_depth=4, info=False)
+    check("root TB draw: score 0", score == 0, "%s %d" % (move_to_uci(m),
+                                                          score))
+    # The root keeps the best WDL even when the DTZ probe fails (with the
+    # test set, g8=Q needs the missing KQvKB table): ranking by WDL alone.
+    fen = "8/6P1/8/8/k7/3K3b/8/8 b - - 0 1"
+    pos = Position(fen)
+    ranked = s.tb_root_probe(pos, pos.gen_legal())
+    m, score = s.search(Position(fen), max_depth=4, info=False)
+    b0 = chess.Board(fen)
+    b0.push_uci(move_to_uci(m))
+    check("root keeps the draw (WDL-only ranking if DTZ fails)",
+          ranked is not None and ranked[0] == 0 and score == 0
+          and ref.probe_wdl(b0) == 0,
+          "%s %d, dtz used: %s" % (move_to_uci(m), score,
+                                   ranked and ranked[2]))
+
+    # In-search WDL probes (non-root nodes with a fresh 50-move counter).
+    s2 = Searcher()
+    s2.set_tablebase(tb)
+    for fen, want in (("8/8/8/4k3/8/8/8/KQ6 w - - 0 1", TB_WIN - 1),
+                      ("8/8/8/4k3/8/8/8/KQ6 b - - 0 1", 1 - TB_WIN),
+                      ("8/8/4k3/8/8/2b1K3/8/4R3 w - - 0 1", 0),
+                      ("8/8/4k3/4p3/4P3/4K3/8/8 w - - 0 1", 0)):
+        s2.tt.clear()
+        got = s2.negamax(Position(fen), 2, -INF, INF, 1, True)
+        check("in-search WDL score %s" % fen, got == want,
+              "got %d want %d" % (got, want))
+    s2.tt.clear()
+    got = s2.negamax(Position("8/8/8/4k3/8/8/8/KQ6 w - - 7 1"), 2, -INF, INF,
+                     1, True)
+    check("no in-search probe with a running 50-move counter",
+          abs(got) < 20000, "got %d" % got)
+    s2.set_tablebase(tb, probe_depth=5)
+    s2.tt.clear()
+    got = s2.negamax(Position("8/8/8/4k3/8/8/8/KQ6 w - - 0 1"), 2, -INF, INF,
+                     1, True)
+    check("SyzygyProbeDepth respected", abs(got) < 20000, "got %d" % got)
+    # A capture into a won table from outside the probe limit.
+    s3 = Searcher()
+    s3.set_tablebase(tb, probe_limit=4)
+    pos = Position("3r3k/p7/8/8/8/8/8/3Q2K1 w - - 0 1")
+    m, score = s3.search(pos, max_depth=3, info=False)
+    check("search converts into a won table (Qxd8+, KQvKP)",
+          move_to_uci(m) == "d1d8" and score >= TB_WIN - engine.MAX_PLY
+          and s3.tb_hits > 0,
+          "%s %d tbhits %d" % (move_to_uci(m), score, s3.tb_hits))
+
+    # A checkmating capture is reported as mate, not as a TB win.
+    s4 = Searcher()
+    s4.set_tablebase(tb, probe_limit=3)   # root (4 men) out of range
+    m, score = s4.search(Position("1b5k/8/6K1/8/8/8/8/1R6 w - - 0 1"),
+                         max_depth=3, info=False)
+    check("in-search probe keeps mate scores (Rxb8#)",
+          move_to_uci(m) == "b1b8" and score == engine.MATE - 1,
+          "%s %d" % (move_to_uci(m), score))
+    # TB scores are stored node-relative in the TT (like mate scores).
+    s4.set_tablebase(tb)
+    s4.tt.clear()
+    p4 = Position("8/8/8/4k3/8/8/8/KQ6 w - - 0 1")
+    s4.negamax(p4, 2, -INF, INF, 1, True)
+    stored = s4.tt[p4.hash][2]
+    got = s4.negamax(p4, 2, -INF, INF, 3, True)
+    check("TB score stored ply-relative in the TT",
+          stored == TB_WIN and got == TB_WIN - 3,
+          "stored %d, read at ply 3 %d" % (stored, got))
+    # A zeroing win at halfmove 99 is a real win (the capture resets the
+    # clock), not a cursed win.
+    fen = "8/8/8/3k4/8/8/1b6/KR6 w - - 99 80"
+    pos = Position(fen)
+    ranked = s4.tb_root_probe(pos, pos.gen_legal())
+    m, score = s4.search(Position(fen), max_depth=3, info=False)
+    check("zeroing win at halfmove 99 counts as a win",
+          ranked is not None and ranked[0] == 2
+          and score >= TB_WIN - engine.MAX_PLY
+          and move_to_uci(m) in ("a1b2", "b1b2"),
+          "%s %d class %s" % (move_to_uci(m), score, ranked and ranked[0]))
+    # A truncated table file: the probe is ignored, the search still
+    # finishes from the right position.
+    with tempfile.TemporaryDirectory() as bad:
+        with open(os.path.join(bad, "KRvK.rtbw"), "wb") as f:
+            with open(os.path.join(path.split(os.pathsep)[0],
+                                   "KRvK.rtbw"), "rb") as g:
+                f.write(g.read(100))
+        btb = engine.Syzygy(bad, module)
+        s5 = Searcher()
+        s5.set_tablebase(btb)
+        fen = "8/8/8/4k3/8/3p4/8/3RK3 w - - 0 1"
+        pos = Position(fen)
+        legal = pos.gen_legal()
+        try:
+            m, _ = s5.search(pos, max_depth=4, info=False)
+            ok, detail = m in legal and pos.to_fen() == fen, move_to_uci(m)
+        except Exception as exc:
+            ok, detail = False, "raised %r" % exc
+        btb.close()
+    check("corrupt table file: probe ignored, no crash", ok, detail)
+
+    # Tablebases off (or nothing in range): the search is unchanged.
+    for fen, depth in ((START_FEN, 4),
+                       ("r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/"
+                        "R3K2R w KQkq - 0 1", 3),
+                       ("8/8/4k3/8/2R5/4K3/4P3/4r3 w - - 0 50", 5)):
+        fresh = Searcher()
+        r0 = fresh.search(Position(fen), max_depth=depth, info=False)
+        n0 = fresh.nodes
+        toggled = Searcher()
+        toggled.set_tablebase(tb)
+        toggled.set_tablebase(None)
+        r1 = toggled.search(Position(fen), max_depth=depth, info=False)
+        check("TB off: identical search %s" % fen[:20],
+              r0 == r1 and n0 == toggled.nodes and toggled.tb_hits == 0,
+              "%s/%d vs %s/%d" % (r0, n0, r1, toggled.nodes))
+    for fen, depth in ((START_FEN, 4),):
+        fresh = Searcher()
+        r0 = fresh.search(Position(fen), max_depth=depth, info=False)
+        on = Searcher()
+        on.set_tablebase(tb)
+        r1 = on.search(Position(fen), max_depth=depth, info=False)
+        check("TB on, nothing in range: identical search",
+              r0 == r1 and fresh.nodes == on.nodes, "%s vs %s" % (r0, r1))
+    ref.close()
+    tb.close()
+
+    # UCI options.
+    proc = subprocess.Popen([sys.executable, "main.py"],
+                            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                            text=True, bufsize=1)
+
+    def send(cmd):
+        proc.stdin.write(cmd + "\n")
+        proc.stdin.flush()
+
+    def read_until(token, timeout=30):
+        lines = []
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            line = proc.stdout.readline()
+            if not line:
+                break
+            lines.append(line.strip())
+            if line.startswith(token):
+                return lines
+        return lines
+
+    try:
+        send("uci")
+        lines = read_until("uciok")
+        for opt in ("SyzygyPath", "SyzygyProbeLimit", "SyzygyProbeDepth"):
+            check("declares %s option" % opt,
+                  any(l.startswith("option name %s " % opt) for l in lines))
+        send("setoption name SyzygyPath value /nonexistent/zimua-syzygy")
+        send("isready")
+        lines = read_until("readyok")
+        check("bad SyzygyPath -> info string, no crash",
+              any("Syzygy: off" in l and "unusable" in l for l in lines),
+              " | ".join(lines))
+        send("position fen 8/8/8/4k3/8/8/8/KQ6 w - - 0 1")
+        send("go depth 3")
+        lines = read_until("bestmove")
+        check("bad SyzygyPath: still searches",
+              any(l.startswith("bestmove") for l in lines)
+              and not any("tbhits" in l for l in lines))
+        send("setoption name SyzygyPath value %s" % path)
+        send("setoption name SyzygyProbeLimit value 4")
+        send("isready")
+        lines = read_until("readyok")
+        check("good SyzygyPath -> info string with table counts",
+              any("WDL" in l and "DTZ" in l and "<= 4 pieces" in l
+                  for l in lines), " | ".join(lines))
+        send("go depth 10")
+        lines = read_until("bestmove")
+        info = [l for l in lines if l.startswith("info depth")]
+        check("TB win at root: info line with TB score and tbhits",
+              bool(info) and " tbhits " in info[-1]
+              and int(info[-1].split(" score cp ")[1].split()[0])
+              > TB_WIN - 100, info[-1] if info else " | ".join(lines))
+        send("setoption name SyzygyPath value <empty>")
+        send("isready")
+        lines = read_until("readyok")
+        check("empty SyzygyPath switches probing off",
+              any("Syzygy: off" in l for l in lines))
+        send("go depth 3")
+        lines = read_until("bestmove")
+        check("probing off: no tbhits in info",
+              not any("tbhits" in l for l in lines))
+        send("quit")
+        proc.wait(timeout=5)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+
 
 # ---------------------------------------------------------------------------
 # NNUE
@@ -1486,6 +1862,14 @@ def run_rules_and_search(label, eval_specific, perft_cap=None):
 
 def main():
     t0 = time.time()
+    if SYZYGY_ONLY:
+        test_syzygy()
+        print()
+        if failures:
+            print("FAILED (%d): %s" % (len(failures), ", ".join(failures)))
+            sys.exit(1)
+        print("All tests passed in %.1fs." % (time.time() - t0))
+        return
     default_net = engine.NETWORK   # shipped net, if nnue/zimua.nnue exists
     tmpdir = tempfile.mkdtemp(prefix="zimua-test-")
     test_net_path = os.path.join(tmpdir, "test.nnue")
@@ -1533,6 +1917,7 @@ def main():
         test_nnue_symmetry(test_net3)
         engine.set_network(default_net)
         test_uci()
+        test_syzygy()
         test_nnue_uci(test_net_path, test_net2_path, test_net3_path)
     finally:
         engine.set_network(default_net)

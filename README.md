@@ -38,6 +38,8 @@ prioritized improvement backlog.
 - Null-move pruning, late move reductions, check extensions
 - Move ordering: TT move, MVV-LVA captures, killers, history heuristic
 - Mate-distance pruning; correct mate-in-N scores
+- Optional Syzygy endgame tablebases (`SyzygyPath`; needs python-chess,
+  off by default) — see [Endgame tablebases](#endgame-tablebases-syzygy-optional)
 
 **Evaluation**
 
@@ -134,6 +136,106 @@ thinks, then `bestmove ...`.
 - `perft <n>` — count legal move paths to depth *n* (split by root move)
 - `eval` — static evaluation of the current position (NNUE and HCE scores when a net is loaded)
 
+## Endgame tablebases (Syzygy, optional)
+
+Zimua can probe [Syzygy](https://syzygy-tables.info/) tablebases, which
+hold the exact result of every position with few pieces. This is
+**optional and off by default**: without `SyzygyPath` the engine needs
+nothing beyond Python and searches exactly as before.
+
+**1. Download the tables.** The 3-4-5-piece set is about 1 GB (WDL tables
+`*.rtbw` ≈ 0.4 GB, used during the search; DTZ tables `*.rtbz` ≈ 0.6 GB,
+used at the root to convert won endgames). Official mirrors:
+<https://tablebase.lichess.ovh/tables/standard/3-4-5-wdl/> and
+<https://tablebase.lichess.ovh/tables/standard/3-4-5-dtz/>.
+
+```sh
+mkdir -p ~/syzygy && cd ~/syzygy
+base=https://tablebase.lichess.ovh/tables/standard
+for d in 3-4-5-wdl 3-4-5-dtz; do
+    for f in $(curl -s "$base/$d/" | grep -o 'K[A-Za-z]*\.rtb[wz]' | sort -u); do
+        [ -f "$f" ] || { curl -sSf -o "$f.part" "$base/$d/$f" && mv "$f.part" "$f"; }
+    done
+done
+ls *.rtbw | wc -l     # 145 WDL files (and 145 .rtbz)
+```
+
+(Prefer this loop to a recursive `wget -r`: wget honours the site's
+robots.txt, which excludes `/tables`; the loop above downloads the listed
+files one by one, each to a `.part` name renamed only when complete, so an
+interrupted run can simply be restarted. A corrupt or truncated table is
+reported with an `info string` and ignored rather than crashing a search.)
+
+(6-piece tables are ~150 GB and 7-piece ~17 TB; any subset works — the
+engine only probes positions whose tables are present.)
+
+**2. Install python-chess for the interpreter that runs the engine.** The
+probing code is python-chess's `chess.syzygy`, imported only when
+`SyzygyPath` is set:
+
+```sh
+pypy3 -m pip install --user chess        # PyPy (what ziuma.sh prefers)
+python3 -m pip install --user chess      # or CPython
+```
+
+On distributions that refuse `pip --user` for the system interpreter
+(Arch: "externally-managed-environment"), use a PyPy virtualenv
+(`pypy3 -m venv ~/.venvs/zimua && ~/.venvs/zimua/bin/pip install chess`
+and run the engine with that venv's `pypy3`). If `chess` is not importable,
+Zimua also looks in a project virtualenv next to the running script or in
+its parent directory (`.venv/lib/python*/site-packages`, or
+`.venv/lib/pypy*/site-packages` for a PyPy venv, or `.venv/Lib/site-packages`
+on Windows; e.g. the `.venv` created for the match tooling); python-chess is pure Python, so a CPython
+venv's copy works under PyPy too.
+
+**3. Point the engine at the tables** with the UCI options:
+
+| Option | Default | Meaning |
+|---|---|---|
+| `SyzygyPath` | empty (off) | Table directory; several directories separated by `:` (`;` on Windows). Empty switches probing off |
+| `SyzygyProbeLimit` | 7 | Probe positions with at most this many pieces (kings included); the effective limit is also capped by the largest table found |
+| `SyzygyProbeDepth` | 1 | Minimum remaining search depth for probes inside the search |
+
+```
+setoption name SyzygyPath value /home/me/syzygy
+isready
+info string Syzygy: 145 WDL and 145 DTZ tables, up to 5 pieces (python-chess 1.11.2); probing <= 5 pieces, depth >= 1
+readyok
+```
+
+A bad path or a missing python-chess is reported the same way
+(`info string Syzygy: off (...)`) and the engine keeps playing without
+tablebases. In `engines.json` (tournament.py) add
+`"options": {"SyzygyPath": "/home/me/syzygy"}`; with match.py use
+`--option1 SyzygyPath=/home/me/syzygy` (and/or `--option2`).
+
+How they are used:
+
+- **Root:** when the position on the board is in the tables, every legal
+  move is ranked by its 50-move-rule-aware result (DTZ). A won position is
+  played straight from the tables — mate in one if available, otherwise
+  the move that reaches the next capture/pawn move/mate fastest — with no
+  search. In a drawn or lost position only the moves that keep the best
+  result are searched (for a loss, those that resist longest), and the
+  reported score is the tablebase result. If a DTZ probe is impossible
+  (no `.rtbz` files, or a table that a promotion or capture leads to is
+  missing) the moves are ranked by WDL alone and the winning / drawing
+  moves are searched instead; that ignores the 50-move counter, so keep
+  complete sets of WDL *and* DTZ files.
+- **Search:** right after a capture or pawn move (when the WDL tables are
+  exact), a position in range is probed and scored as a win
+  (`25000 - ply` cp), draw (0) or loss; results are cached. A win that the
+  50-move rule turns into a draw ("cursed win") scores 0. `info` lines
+  carry the standard `tbhits` field while tablebases are active.
+- TB wins are reported as `score cp` around ±25000 rather than as fake
+  mates; match.py and tournament.py adjudicate anything beyond ±700 cp as
+  decisive, so they count as wins.
+
+Licensing: Zimua is MIT-licensed and contains no python-chess code.
+python-chess is GPL-3.0; it is an optional, separately installed
+dependency that the engine imports at run time only when you enable
+tablebases.
+
 ## Neural-network evaluation (NNUE)
 
 The full pipeline is documented in [nnue/README.md](nnue/README.md); in
@@ -195,6 +297,7 @@ play it against a frozen baseline:
 .venv/bin/python match.py --games 200 --movetime 100
 .venv/bin/python match.py --e2 versions/zimua-1.0.py --pgn match.pgn
 .venv/bin/python match.py --python1 pypy3          # candidate under PyPy
+.venv/bin/python match.py --option1 SyzygyPath=$HOME/syzygy   # UCI option for e1
 ```
 
 The runner plays color-swapped game pairs from a built-in opening book,
@@ -378,3 +481,11 @@ The suite verifies:
   (skipped automatically if the package isn't installed)
 - The UCI protocol end-to-end via a subprocess, including time controls,
   `ThinkTime`, and `stop` during `go infinite`
+- Syzygy tablebases (only with python-chess installed and
+  `ZIMUA_SYZYGY_TEST_PATH=/path/to/tables`, which needs at least KQvK,
+  KRvK, KBNvK, KRvKB and KPvKP; otherwise skipped with a note): won
+  KQvK/KRvK/KBNvK positions are converted against python-chess's perfect
+  defence within the 50-move rule, KRvKB/KPvKP draws are held, cursed
+  wins score as draws, in-search WDL scores, the UCI options (a bad path
+  only produces an info string), and that the search is unchanged with
+  tablebases off. `python tests.py --syzygy` runs just these.

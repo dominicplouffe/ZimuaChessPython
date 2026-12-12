@@ -7,7 +7,9 @@ alpha-beta searcher (iterative deepening, transposition table, quiescence
 search, null-move pruning, PVS, LMR, killer/history move ordering) and an
 NNUE evaluation (quantized efficiently-updatable network, loaded from
 nnue/zimua.nnue with the standard library), falling back to a tapered
-PeSTO hand-crafted evaluation when no network is available.
+PeSTO hand-crafted evaluation when no network is available.  Optional
+Syzygy endgame tablebase probing (UCI option SyzygyPath) uses python-chess
+at run time when enabled; with it unset the engine has no dependencies.
 
 Run:  python main.py          (starts the UCI loop)
 
@@ -1400,6 +1402,205 @@ class TimeUp(Exception):
     pass
 
 
+# ---------------------------------------------------------------------------
+# Syzygy endgame tablebases (optional)
+#
+# Probing uses python-chess's chess.syzygy module (GPL-3.0), imported at run
+# time only when the SyzygyPath option is set; nothing of it is bundled, so
+# the engine stays dependency-free.  Without SyzygyPath the search runs
+# exactly as before (one `self.tb is not None` test per negamax node).
+#
+# Scores: a tablebase win is TB_WIN - ply (a loss the negation), above any
+# static eval (|eval| <= 20000) and far below MATE_BOUND, so mate scores
+# and mate-distance logic are untouched.  25000 (not 30000) keeps reported
+# TB wins clear of the "mate" display range of tooling that maps mates to
+# +/-30000 cp (tournament.py shows |cp| >= 29000 as M<n>), while still
+# far above the 700 cp win-adjudication threshold of match.py /
+# tournament.py.  Cursed wins / blessed losses (drawn by the 50-move rule)
+# score 0 like any draw.
+# ---------------------------------------------------------------------------
+
+TB_WIN = 25000
+# Scores beyond +/-TB_BOUND (TB wins/losses and mates) are ply-relative:
+# the TT stores them relative to the node (score + ply for wins) and the
+# read undoes it, so distances stay right across transpositions and moves.
+# Without tables no search score lies in (TB_BOUND, MATE_BOUND], so this
+# matches the old mate-only adjustment exactly.
+TB_BOUND = TB_WIN - MAX_PLY
+TB_CACHE_LIMIT = 1 << 18   # in-search WDL probe cache entries
+
+_SYZYGY_MODULE = None      # chess.syzygy once imported
+_SYZYGY_SOURCE = ""        # where it came from, for the status line
+
+
+def import_chess_syzygy():
+    """Import python-chess's chess.syzygy.  Returns (module, None) or
+    (None, message).  When it is not importable as is, a project
+    virtualenv next to the running script (or in its parent directory,
+    for versions/zimua-X.py) is tried: <dir>/.venv/lib/python*/
+    site-packages (CPython venv), <dir>/.venv/lib/pypy*/site-packages
+    (PyPy venv) or <dir>/.venv/Lib/site-packages (Windows).  python-chess
+    is pure Python, so a CPython venv's copy also works under PyPy."""
+    global _SYZYGY_MODULE, _SYZYGY_SOURCE
+    if _SYZYGY_MODULE is not None:
+        return _SYZYGY_MODULE, None
+    try:
+        import chess.syzygy
+        _SYZYGY_MODULE = chess.syzygy
+        return _SYZYGY_MODULE, None
+    except ImportError:
+        pass
+    import glob
+    tried = []
+    for d in (ENGINE_DIR, os.path.dirname(ENGINE_DIR)):
+        cands = []
+        for pat in (("lib", "python*"), ("lib", "pypy*"), ("Lib",)):
+            cands += sorted(glob.glob(os.path.join(
+                d, ".venv", *(pat + ("site-packages",)))))
+        for sp in cands:
+            if sp in sys.path:
+                continue
+            tried.append(sp)
+            sys.path.append(sp)
+            try:
+                import chess.syzygy
+                _SYZYGY_MODULE = chess.syzygy
+                _SYZYGY_SOURCE = sp
+                return _SYZYGY_MODULE, None
+            except ImportError:
+                for name in [n for n in sys.modules
+                             if n == "chess" or n.startswith("chess.")]:
+                    del sys.modules[name]
+            finally:
+                sys.path.remove(sp)
+    return None, ("python-chess not found, needed for Syzygy probing%s; "
+                  "install it for this interpreter, e.g. "
+                  "'pypy3 -m pip install --user chess' (or use a PyPy venv)"
+                  % ("; also tried " + ", ".join(tried) if tried else ""))
+
+
+class Syzygy:
+    """A set of Syzygy tables opened through chess.syzygy.
+
+    `paths` may name several directories separated by os.pathsep.
+    Raises ValueError / OSError when nothing usable is found."""
+
+    def __init__(self, paths, module):
+        self.module = module
+        self.chess = sys.modules["chess"]
+        dirs = [d for d in paths.split(os.pathsep) if d.strip()]
+        if not dirs:
+            raise ValueError("empty path")
+        tb = module.Tablebase()
+        try:
+            for d in dirs:
+                d = os.path.expanduser(d.strip())
+                if not os.path.isdir(d):
+                    raise ValueError("'%s' is not a directory" % d)
+                tb.add_directory(d)
+            wdl = {id(t): k for k, t in tb.wdl.items()}
+            dtz = {id(t): k for k, t in tb.dtz.items()}
+            if not wdl:
+                raise ValueError("no Syzygy tables (*.rtbw) in '%s'" % paths)
+        except Exception:
+            tb.close()
+            raise
+        self.tb = tb
+        self.bad_tables = set()
+        self.wdl_count = len(wdl)
+        self.dtz_count = len(dtz)
+        # "KQvKR" -> 5 pieces (the key minus the 'v').
+        self.max_pieces = max(len(k) - 1 for k in tb.wdl)
+        # Building a chess.Board through its bitboard attributes is ~7x
+        # faster than via a FEN; verify it once and fall back if this
+        # python-chess version disagrees.
+        self.fast_board = True
+        try:
+            for fen in ("8/8/2k5/8/2Pp4/8/3R4/2K5 b - c3 0 1",
+                        "4k3/8/8/8/8/8/8/R3K3 w - - 0 1"):
+                if self.board(Position(fen)).fen() != \
+                        self.chess.Board(fen).fen():
+                    self.fast_board = False
+        except Exception:
+            self.fast_board = False
+
+    def describe(self):
+        return ("Syzygy: %d WDL and %d DTZ tables, up to %d pieces "
+                "(python-chess %s%s)"
+                % (self.wdl_count, self.dtz_count, self.max_pieces,
+                   getattr(self.chess, "__version__", "?"),
+                   " from " + _SYZYGY_SOURCE if _SYZYGY_SOURCE else ""))
+
+    def close(self):
+        self.tb.close()
+
+    def board(self, pos):
+        """chess.Board for `pos` (callers ensure no castling rights)."""
+        chess = self.chess
+        if not self.fast_board:
+            return chess.Board(pos.to_fen())
+        bb = [0] * 16
+        board = pos.board
+        for sq in VALID_SQUARES:
+            p = board[sq]
+            if p:
+                bb[p] |= 1 << SQ64[sq]
+        b = chess.Board(None)
+        b.pawns = bb[WP] | bb[BP]
+        b.knights = bb[WN] | bb[BN]
+        b.bishops = bb[WB] | bb[BB]
+        b.rooks = bb[WR] | bb[BR]
+        b.queens = bb[WQ] | bb[BQ]
+        b.kings = bb[WK] | bb[BK]
+        w = bb[WP] | bb[WN] | bb[WB] | bb[WR] | bb[WQ] | bb[WK]
+        k = bb[BP] | bb[BN] | bb[BB] | bb[BR] | bb[BQ] | bb[BK]
+        b.occupied_co[chess.WHITE] = w
+        b.occupied_co[chess.BLACK] = k
+        b.occupied = w | k
+        b.promoted = 0
+        b.turn = pos.side == WHITE
+        b.castling_rights = 0
+        b.ep_square = SQ64[pos.ep] if pos.ep >= 0 else None
+        b.halfmove_clock = pos.halfmove
+        b.fullmove_number = pos.fullmove
+        return b
+
+    def probe_wdl(self, pos):
+        """WDL (-2..2, side to move, assuming a fresh 50-move counter) or
+        None when the position is not covered (or a table is unreadable)."""
+        try:
+            return self.tb.probe_wdl(self.board(pos))
+        except KeyError:
+            return None
+        except Exception as exc:
+            self._bad_table(exc)
+            return None
+
+    def probe_dtz(self, pos):
+        try:
+            return self.tb.probe_dtz(self.board(pos))
+        except KeyError:
+            return None
+        except Exception as exc:
+            self._bad_table(exc)
+            return None
+
+    def _bad_table(self, exc):
+        """A corrupt / truncated table file (python-chess raises e.g.
+        ValueError 'invalid file size' or an mmap error): treat the
+        position as not covered and report each distinct error once."""
+        msg = str(exc)
+        if msg not in self.bad_tables:
+            self.bad_tables.add(msg)
+            print("info string Syzygy: probe failed, ignoring table: %s"
+                  % msg, flush=True)
+
+
+# Mover's DTZ for a zeroing move, by the WDL of the resulting position
+# (from the mover's view): win -> 1, cursed win -> 101, ...
+_DTZ_BEFORE_ZEROING = {2: 1, 1: 101, 0: 0, -1: -101, -2: -1}
+
+
 class Searcher:
     # Rough bytes per TT entry (int key + tuple value + dict overhead),
     # used to size the table from the UCI Hash option.
@@ -1415,10 +1616,168 @@ class Searcher:
         self.node_limit = None
         self.killers = [[0, 0] for _ in range(MAX_PLY + 2)]
         self.history = [[0] * 16384, [0] * 16384]
+        # Syzygy (see set_tablebase): None = off.
+        self.tb = None
+        self.tb_limit = 0        # probe positions with <= this many pieces
+        self.tb_depth = 1        # min remaining depth for in-search probes
+        self.tb_hits = 0
+        self.tb_cache = {}
 
     def new_game(self):
         self.tt.clear()
         self.history = [[0] * 16384, [0] * 16384]
+        self.tb_cache.clear()
+
+    def set_tablebase(self, tb, probe_limit=7, probe_depth=1):
+        """Use Syzygy tables `tb` (a Syzygy, or None to switch probing
+        off).  Positions with at most min(probe_limit, tb.max_pieces)
+        pieces are probed.  Only call between searches."""
+        if tb is not self.tb:
+            # TT scores were produced with / without the old tables.
+            self.tt.clear()
+            self.tb_cache.clear()
+        self.tb = tb
+        self.tb_limit = min(probe_limit, tb.max_pieces) if tb else 0
+        self.tb_depth = probe_depth
+
+    def tb_probe_wdl(self, pos):
+        """Cached in-search WDL probe (positions with a fresh 50-move
+        counter only, so the hash identifies the result)."""
+        cache = self.tb_cache
+        h = pos.hash
+        if h in cache:
+            wdl = cache[h]
+        else:
+            wdl = self.tb.probe_wdl(pos)
+            if len(cache) >= TB_CACHE_LIMIT:
+                cache.clear()
+            cache[h] = wdl
+        if wdl is not None:
+            self.tb_hits += 1
+        return wdl
+
+    def tb_root_probe(self, pos, legal):
+        """Rank the root moves with the tablebases.  Returns None when no
+        move can be probed, else (best_class, info, use_dtz) where
+        best_class is the best PROVEN class (None if none is proven) and
+        info is a list of (cls, dtz, mate, move): cls is the
+        50-move-aware result for the mover (2 win, 1 cursed win, 0 draw,
+        -1 blessed loss, -2 loss), dtz the mover's distance to a zeroing
+        move in plies (positive when winning), mate whether the move
+        mates; cls is None when that move cannot be probed (a table it
+        leads to is missing), so a partial table set still rules out the
+        moves proven worse instead of giving up on the whole root.  When a
+        DTZ probe fails (no .rtbz file, or a table its 1-ply search needs
+        is missing) the moves are ranked by WDL alone (use_dtz False,
+        dtz 0, no 50-move awareness), like Stockfish's root_probe_wdl."""
+        tb = self.tb
+        cnt50 = pos.halfmove
+        info = []
+        for m in legal:
+            pos.make(m)
+            d = None
+            zcls = None
+            try:
+                mate = False
+                if not pos.has_legal_move():
+                    mate = pos.in_check()
+                    d = 1 if mate else 0
+                elif pos.is_threefold():
+                    d = 0
+                elif pos.halfmove == 0:
+                    wdl = tb.probe_wdl(pos)
+                    if wdl is None:
+                        d = "unknown"
+                        continue
+                    d = _DTZ_BEFORE_ZEROING[-wdl]
+                    # A zeroing move resets the clock (even at 99), so
+                    # its class is the child's WDL as is.
+                    zcls = -wdl
+                else:
+                    dtz = tb.probe_dtz(pos)
+                    if dtz is not None:
+                        d = -dtz
+                        d = d + 1 if d > 0 else d - 1 if d < 0 else 0
+            finally:
+                pos.unmake()
+                if d == "unknown":
+                    info.append((None, 0, False, m))
+            if d == "unknown":
+                continue
+            if d is None:
+                return self.tb_root_probe_wdl(pos, legal)
+            self.tb_hits += 1
+            if mate:
+                cls = 2
+            elif zcls is not None:
+                cls = zcls
+            elif d > 0:
+                cls = 2 if d + cnt50 <= 99 else 1
+            elif d < 0:
+                cls = -2 if -d + cnt50 <= 100 else -1
+            else:
+                cls = 0
+            info.append((cls, d, mate, m))
+        return self._tb_rank(info, True)
+
+    @staticmethod
+    def _tb_rank(info, use_dtz):
+        known = [i[0] for i in info if i[0] is not None]
+        if not known:
+            return None
+        return max(known), info, use_dtz
+
+    def tb_root_probe_wdl(self, pos, legal):
+        """WDL-only fallback of tb_root_probe (see there)."""
+        tb = self.tb
+        info = []
+        for m in legal:
+            pos.make(m)
+            try:
+                mate = False
+                if not pos.has_legal_move():
+                    mate = pos.in_check()
+                    cls = 2 if mate else 0
+                elif pos.is_threefold():
+                    cls = 0
+                else:
+                    wdl = tb.probe_wdl(pos)
+                    cls = None if wdl is None else -wdl
+            finally:
+                pos.unmake()
+            if cls is not None:
+                self.tb_hits += 1
+            info.append((cls, 0, mate, m))
+        return self._tb_rank(info, False)
+
+    def tb_node(self, pos, depth, ply, h, tt_move):
+        """In-search Syzygy WDL probe (negamax, ply > 0).  Only right
+        after a capture / pawn move (a fresh 50-move counter, which the
+        WDL tables assume).  Returns the score (also stored in the TT) or
+        None when the node is not probed.  Kept out of negamax so the hot
+        path with tables off is a single `self.tb is not None` test."""
+        if (pos.halfmove or pos.npieces > self.tb_limit or pos.castling
+                or depth < self.tb_depth):
+            return None
+        wdl = self.tb_probe_wdl(pos)
+        if wdl is None:
+            return None
+        if wdl > 1:
+            score, flag = TB_WIN - ply, TT_LOWER
+        elif wdl < -1:
+            if pos.in_check() and not pos.has_legal_move():
+                # Checkmated: report the mate, not a TB loss.
+                return -MATE + ply
+            score, flag = ply - TB_WIN, TT_UPPER
+        else:
+            score, flag = 0, TT_EXACT
+        if len(self.tt) >= self.tt_limit:
+            self.tt.clear()
+        # Stored node-relative (see TB_BOUND): +/-TB_WIN.
+        self.tt[h] = (min(depth + 6, MAX_PLY), flag,
+                      TB_WIN if wdl > 1 else -TB_WIN if wdl < -1 else 0,
+                      tt_move)
+        return score
 
     def check_limits(self):
         if self.stop:
@@ -1514,9 +1873,9 @@ class Searcher:
             tt_move = e_move
             if e_depth >= depth and ply > 0:
                 score = e_score
-                if score > MATE_BOUND:
+                if score > TB_BOUND:
                     score -= ply
-                elif score < -MATE_BOUND:
+                elif score < -TB_BOUND:
                     score += ply
                 if e_flag == TT_EXACT:
                     return score
@@ -1524,6 +1883,12 @@ class Searcher:
                     return score
                 if e_flag == TT_UPPER and score <= alpha:
                     return score
+
+        # Syzygy WDL probe (see tb_node).
+        if self.tb is not None and ply > 0:
+            score = self.tb_node(pos, depth, ply, h, tt_move)
+            if score is not None:
+                return score
 
         # Reverse futility pruning (third attempt — see ROADMAP S1+S2).
         # The earlier failures needed an eval that was fast AND accurate;
@@ -1641,9 +2006,9 @@ class Searcher:
             return -MATE + ply if in_check else 0
 
         store = best
-        if store > MATE_BOUND:
+        if store > TB_BOUND:
             store += ply
-        elif store < -MATE_BOUND:
+        elif store < -TB_BOUND:
             store -= ply
         if best >= beta:
             flag = TT_LOWER
@@ -1722,8 +2087,60 @@ class Searcher:
         if not legal:
             return 0, (-MATE if pos.in_check() else 0)
 
+        # Root in tablebase range: play a won position straight from the
+        # DTZ tables; otherwise (or with WDL-only ranking) search only the
+        # moves that keep the best result, and report the tablebase score.
+        self.tb_hits = 0
+        tb_score = None
+        if (self.tb is not None and pos.npieces <= self.tb_limit
+                and not pos.castling):
+            ranked = self.tb_root_probe(pos, legal)
+            if ranked is not None:
+                best_cls, tb_info, use_dtz = ranked
+                if best_cls == 2 and (use_dtz or any(i[2] for i in tb_info)):
+                    # Mate in one first, then the fastest zeroing move.
+                    _, d, mate, move = min(
+                        (i for i in tb_info if i[0] == 2),
+                        key=lambda i: (not i[2], i[1]))
+                    score = MATE - 1 if mate else TB_WIN - d
+                    if info:
+                        elapsed = time.time() - start
+                        print("info depth 1 seldepth 1 %s nodes 0 nps 0 "
+                              "tbhits %d time %d pv %s" % (
+                                  "score mate 1" if mate
+                                  else "score cp %d" % score,
+                                  self.tb_hits, int(elapsed * 1000),
+                                  move_to_uci(move)), flush=True)
+                    return move, score
+                keep = [i for i in tb_info if i[0] == best_cls]
+                unknown = [i for i in tb_info if i[0] is None]
+                if unknown:
+                    # Partial tables: keep the moves proven to hold the
+                    # best known result plus the moves that could not be
+                    # probed (one of those might be better), drop only the
+                    # moves proven worse, and report the search's score.
+                    if best_cls == -2 and use_dtz:
+                        longest = min(i[1] for i in keep)
+                        keep = [i for i in keep if i[1] == longest]
+                    legal = [i[3] for i in keep + unknown]
+                elif best_cls == 2:
+                    # WDL tables only: search the winning moves.
+                    tb_score = TB_WIN - 1
+                elif best_cls == -2 and not use_dtz:
+                    tb_score = 1 - TB_WIN
+                elif best_cls == -2:
+                    # Lost: resist as long as possible (longest DTZ).
+                    longest = min(i[1] for i in keep)
+                    keep = [i for i in keep if i[1] == longest]
+                    tb_score = -TB_WIN - longest
+                else:
+                    tb_score = 0
+                if not unknown:
+                    legal = [i[3] for i in keep]
+
         best_move = legal[0]
         best_score = -INF
+        out_score = best_score
         board = pos.board
         # An aborted iteration (TimeUp) unwinds the stack via the exception,
         # skipping the unmake() calls; remember the depth so the position
@@ -1773,21 +2190,28 @@ class Searcher:
 
             best_move = iter_best
             best_score = iter_score
+            # Root in the tablebases: its (50-move-aware) result is the
+            # score, unless the search proved a mate.
+            out_score = best_score
+            if tb_score is not None and abs(best_score) <= MATE_BOUND:
+                out_score = tb_score
             elapsed = time.time() - start
 
             if info:
-                if abs(best_score) > MATE_BOUND:
-                    mate_in = (MATE - abs(best_score) + 1) // 2
-                    score_str = "score mate %d" % (mate_in if best_score > 0
+                if abs(out_score) > MATE_BOUND:
+                    mate_in = (MATE - abs(out_score) + 1) // 2
+                    score_str = "score mate %d" % (mate_in if out_score > 0
                                                    else -mate_in)
                 else:
-                    score_str = "score cp %d" % best_score
+                    score_str = "score cp %d" % out_score
                 pv = self.pv_line(pos, best_move, depth)
-                print("info depth %d seldepth %d %s nodes %d nps %d "
+                print("info depth %d seldepth %d %s nodes %d nps %d%s "
                       "hashfull %d time %d pv %s" % (
                           depth, max(self.seldepth, depth), score_str,
                           self.nodes,
                           int(self.nodes / max(elapsed, 0.001)),
+                          "" if self.tb is None
+                          else " tbhits %d" % self.tb_hits,
                           min(1000, len(self.tt) * 1000 // self.tt_limit),
                           int(elapsed * 1000),
                           " ".join(move_to_uci(m) for m in pv)), flush=True)
@@ -1801,7 +2225,7 @@ class Searcher:
             if len(legal) == 1 and time_limit is not None:
                 break
 
-        return best_move, best_score
+        return best_move, out_score
 
 
 # ---------------------------------------------------------------------------
@@ -1824,6 +2248,44 @@ class UCIEngine:
         self.use_nnue = True               # UseNNUE option
         self.eval_note_pending = False     # report eval choice at isready
         self.eval_note = self.apply_eval_options()
+        self.syzygy_path = ""      # SyzygyPath option ("" = no tablebases)
+        self.syzygy_limit = 7      # SyzygyProbeLimit option
+        self.syzygy_depth = 1      # SyzygyProbeDepth option
+        self.tablebase = None      # open Syzygy tables, or None
+        self.tb_note = None        # report tablebase status at isready
+
+    # -- Syzygy tablebases -----------------------------------------------------
+
+    def apply_syzygy_options(self, reopen):
+        """(Re)open the tables named by SyzygyPath when `reopen`, then
+        hand them and the probe limits to the searcher.  Never raises: a
+        problem is reported as an info string and probing stays off."""
+        self.wait_for_search()
+        if reopen:
+            if self.tablebase is not None:
+                self.searcher.set_tablebase(None)
+                self.tablebase.close()
+                self.tablebase = None
+            path = self.syzygy_path
+            if not path:
+                self.tb_note = "Syzygy: off (SyzygyPath is empty)"
+            else:
+                module, err = import_chess_syzygy()
+                if module is None:
+                    self.tb_note = "Syzygy: off (%s)" % err
+                else:
+                    try:
+                        self.tablebase = Syzygy(path, module)
+                        self.tb_note = self.tablebase.describe()
+                    except Exception as exc:
+                        self.tb_note = ("Syzygy: off (SyzygyPath '%s' "
+                                        "unusable: %s)" % (path, exc))
+        self.searcher.set_tablebase(self.tablebase, self.syzygy_limit,
+                                    self.syzygy_depth)
+        if self.tablebase is not None:
+            self.tb_note = "%s; probing <= %d pieces, depth >= %d" % (
+                self.tablebase.describe(), self.searcher.tb_limit,
+                self.syzygy_depth)
 
     # -- evaluation selection ------------------------------------------------
 
@@ -1911,6 +2373,12 @@ class UCIEngine:
         print("option name EvalFile type string default %s"
               % (DEFAULT_EVALFILE or "<empty>"), flush=True)
         print("option name UseNNUE type check default true", flush=True)
+        print("option name SyzygyPath type string default <empty>",
+              flush=True)
+        print("option name SyzygyProbeLimit type spin default 7 min 0 max 7",
+              flush=True)
+        print("option name SyzygyProbeDepth type spin default 1 min 1 "
+              "max 100", flush=True)
         self.print_eval_note()
         print("uciok", flush=True)
 
@@ -1952,6 +2420,15 @@ class UCIEngine:
                     "false", "0", "off", "no")
                 self.eval_note = self.apply_eval_options()
                 self.eval_note_pending = True
+            elif name == "syzygypath":
+                self.syzygy_path = "" if value == "<empty>" else value
+                self.apply_syzygy_options(reopen=True)
+            elif name == "syzygyprobelimit":
+                self.syzygy_limit = min(7, max(0, int(value)))
+                self.apply_syzygy_options(reopen=False)
+            elif name == "syzygyprobedepth":
+                self.syzygy_depth = min(100, max(1, int(value)))
+                self.apply_syzygy_options(reopen=False)
         except (ValueError, IndexError):
             pass
 
@@ -1999,6 +2476,11 @@ class UCIEngine:
         max_depth = params.get("depth", MAX_PLY)
         node_limit = params.get("nodes")
 
+        # An exception mid-tree leaves self.pos with the tree's moves
+        # still made: remember the root to unwind to.  (No move generation
+        # here: doing it before the search slows PyPy's search ~40%.)
+        root_undo = len(self.pos.undo)
+
         def run():
             try:
                 move, _ = self.searcher.search(
@@ -2006,6 +2488,12 @@ class UCIEngine:
                     time_limit=time_limit, node_limit=node_limit)
             except Exception as exc:  # never die silently mid-game
                 print("info string search error: %s" % exc, flush=True)
+                undo = self.pos.undo
+                while len(undo) > root_undo:
+                    if undo[-1][0] == 0:
+                        self.pos.unmake_null()
+                    else:
+                        self.pos.unmake()
                 legal = self.pos.gen_legal()
                 move = legal[0] if legal else 0
             if move:
@@ -2041,6 +2529,9 @@ class UCIEngine:
                 elif cmd == "isready":
                     if self.eval_note_pending:
                         self.print_eval_note()
+                    if self.tb_note is not None:
+                        print("info string %s" % self.tb_note, flush=True)
+                        self.tb_note = None
                     print("readyok", flush=True)
                 elif cmd == "setoption":
                     self.cmd_setoption(raw_line)

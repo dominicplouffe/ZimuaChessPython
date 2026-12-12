@@ -11,6 +11,7 @@ Usage:
     python match.py --e1 main.py --e2 versions/zimua-1.0.py --games 200
     python match.py --movetime 200 --pgn match.pgn
     python match.py --python1 pypy3 --python2 python3   # interpreter comparison
+    python match.py --option1 SyzygyPath=/path/to/syzygy  # UCI option for e1
 
 Games are played in color-swapped pairs from a built-in book of short
 opening lines, refereed move-by-move (an illegal move or crash loses the
@@ -182,8 +183,11 @@ MATE_SCORE = 30000
 class EngineProc:
     """One UCI engine subprocess."""
 
-    def __init__(self, path, interpreter, movetime_ms, nodes=None):
+    def __init__(self, path, interpreter, movetime_ms, nodes=None,
+                 options=None):
         self.path = path
+        # UCI options sent after uciok, e.g. [("SyzygyPath", "/tb")]
+        self.options = list(options or [])
         self.interpreter = interpreter
         self.movetime_ms = movetime_ms
         self.nodes = nodes  # fixed node budget per move (overrides movetime)
@@ -199,9 +203,24 @@ class EngineProc:
             stderr=subprocess.DEVNULL, text=True, bufsize=1)
         self.send("uci")
         lines = self.read_until("uciok", timeout=15)
+        advertised = {}
         for line in lines:
             if line.startswith("id name "):
                 self.name = line[8:].strip()
+            elif line.startswith("option name "):
+                opt = line[len("option name "):].split(" type ")[0].strip()
+                advertised[opt.lower()] = opt
+        resolved = []
+        for key, value in self.options:
+            # UCI option names are case-insensitive; refuse unknown ones so
+            # a typo cannot silently leave an engine misconfigured.
+            real = advertised.get(key.lower())
+            if real is None:
+                raise RuntimeError("%s: engine has no UCI option %r"
+                                   % (self.name, key))
+            self.send("setoption name %s value %s" % (real, value))
+            resolved.append((real, value))
+        self.options = resolved
         self.send("isready")
         lines += self.read_until("readyok", timeout=15)
         # Engines report setup details such as which evaluation is in use
@@ -400,7 +419,24 @@ def main():
     ap.add_argument("--book-seed", type=int, default=1,
                     help="seed for shuffling the opening book (vary between "
                          "matches so repeats don't replay the same subset)")
+    ap.add_argument("--option1", action="append", default=[],
+                    metavar="NAME=VALUE",
+                    help="UCI option for e1, sent after uciok (repeatable), "
+                         "e.g. --option1 SyzygyPath=/path/to/syzygy")
+    ap.add_argument("--option2", action="append", default=[],
+                    metavar="NAME=VALUE", help="UCI option for e2 (repeatable)")
     args = ap.parse_args()
+
+    def parse_options(items, flag):
+        opts = []
+        for item in items:
+            name, sep, value = item.partition("=")
+            if not sep or not name.strip():
+                sys.exit("%s expects NAME=VALUE, got %r" % (flag, item))
+            opts.append((name.strip(), value.strip()))
+        return opts
+    options1 = parse_options(args.option1, "--option1")
+    options2 = parse_options(args.option2, "--option2")
 
     e2_path = args.e2 or newest_version()
     if not e2_path:
@@ -417,15 +453,25 @@ def main():
     book = list(OPENINGS)
     random.Random(args.book_seed).shuffle(book)
 
-    e1 = EngineProc(args.e1, args.python1, args.movetime, args.nodes)
-    e2 = EngineProc(e2_path, args.python2, args.movetime, args.nodes)
-    e1.start()
-    e2.start()
+    e1 = EngineProc(args.e1, args.python1, args.movetime, args.nodes,
+                    options1)
+    e2 = EngineProc(e2_path, args.python2, args.movetime, args.nodes,
+                    options2)
+    try:
+        e1.start()
+        e2.start()
+    except RuntimeError as exc:
+        e1.quit()
+        e2.quit()
+        sys.exit("start-up failed: %s" % exc)
     budget = ("nodes %d" % args.nodes) if args.nodes \
         else ("movetime %dms" % args.movetime)
     print("match: %s (e1) vs %s (e2), %d games, %s" %
           (e1.name, e2.name, args.games // 2 * 2, budget), flush=True)
     for tag, eng in (("e1", e1), ("e2", e2)):
+        for name, value in eng.options:
+            print("  %s %s: option %s = %s" % (tag, eng.name, name, value),
+                  flush=True)
         for text in eng.info or ["(engine reported no info strings)"]:
             print("  %s %s: %s" % (tag, eng.name, text), flush=True)
 

@@ -188,10 +188,19 @@ Standard practice is to let the GUI handle the book (Banksia can); building
 Polyglot `.bin` reading into the engine is possible but redundant. Recommend:
 configure a book in the GUI, skip in-engine.
 
-**X3. Syzygy endgame tablebases** — *Priority: optional · Impact: perfect ≤7-man endgames · Effort: medium + multi-GB download*
-Probe at search root / low-piece-count nodes. Matters mostly at long time
-controls; a dependency and disk cost. Backlog until endgames are visibly the
-weakest link.
+**X3. Syzygy endgame tablebases** — *Status: DONE (1.11-dev), optional · Impact: perfect ≤7-man endgames · Effort: medium + ~1 GB download for 3-4-5*
+Implemented as an opt-in feature: the `SyzygyPath` / `SyzygyProbeLimit` /
+`SyzygyProbeDepth` UCI options, probing through python-chess's
+`chess.syzygy` (GPL, imported at run time only, never bundled; the engine
+stays dependency-free with the option unset). Root: DTZ-ranked root moves,
+won positions played straight from DTZ, drawn/lost positions searched over
+the moves that keep the result (WDL-only ranking when DTZ cannot be probed). Search: cached WDL probes after zeroing
+moves, scored `±(25000 - ply)` / 0. With `SyzygyPath` empty the search is
+node-for-node identical to before (one `self.tb is not None` test per
+node). Download/installation in README "Endgame tablebases". Strength not
+yet measured: it matters mostly at long time controls and in games that
+reach ≤5-piece endings; a match with `--option1 SyzygyPath=...` would
+quantify it.
 
 **X4. Bitboards** — *Priority: won't do (in Python)*
 The classic C-engine speedup. In Python the constant-factor overhead of int
@@ -278,7 +287,7 @@ bench and a self-vs-self noise floor before spending a match on them.
 | U5 Smarter time management | Needs clock-TC support in match.py first (movetime matches can't measure it) |
 | Value tuning of existing terms | PASSED_/SHIELD_ magnitudes are guesses that happened to win; a systematic sweep could add real Elo without new cost |
 | U4 Ponder | Protocol state machine; free strength in GUI games |
-| E5 mobility, full SEE, X2 book, X3 tablebases | All carry the per-node-cost risk or big dependencies; attempt only with a plan to beat the meta-lesson |
+| E5 mobility, full SEE, X2 book | All carry the per-node-cost risk or big dependencies; attempt only with a plan to beat the meta-lesson |
 | S7 SMP, X4 bitboards | Won't do in pure Python |
 
 ---
