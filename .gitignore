@@ -4,3 +4,4 @@ __pycache__/
 tournaments/
 data/
 analysis-cache.sqlite*
+.env
