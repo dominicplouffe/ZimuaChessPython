@@ -13,7 +13,9 @@ that it learned from data instead of hand-written tables. v1.8 measured
 round-robin; v1.9 adds material-indexed output buckets and more training
 data for another **+62 Elo** over v1.8 (600 games, CI +37..+88), and
 v1.10, trained on a second generation of positions from v1.9's own
-games, **+115 Elo** over v1.9 (600 games, CI +89..+141). See
+games, **+115 Elo** over v1.9 (600 games, CI +89..+141). v1.11 keeps that
+net and fixes time management: it had been using under half of its
+thinking time (**+236 Elo** at 100 ms/move, +45 on a 10+0.1 clock). See
 [Neural-network evaluation](#neural-network-evaluation-nnue) below.
 
 **How strong is it?** A first absolute check: Zimua 1.10 won **15 of 15
@@ -129,8 +131,14 @@ Two ways:
    Set it back to `0` to return to normal clock management. Most GUIs show
    `ThinkTime` in the engine's options dialog.
 
-When given a full clock (`go wtime ... btime ...`), the engine budgets
-roughly `remaining/30 + 0.75 × increment` per move.
+With a fixed time per move (`movetime`, `ThinkTime`) the engine searches
+until the deadline. With a full clock (`go wtime ... btime ...`) it aims
+for `remaining/movestogo + 0.75 × increment` (movestogo 30 by default,
+capped at a quarter of the clock), starts no new iteration after 60% of
+that target, and aborts at `min(3 × target, 0.35 × remaining)`. An
+iteration cut off by the deadline is not wasted: the best root move whose
+search finished in it is played. `MoveOverhead` (default 20 ms) is
+reserved for communication delays.
 
 ### Quick manual session
 

@@ -223,6 +223,46 @@ G64 batches agreed (book seed 2 did not fall away this time). King
 buckets are kept in the code and parked until the dataset is several
 times larger.
 
+### Measurement fix: engine restarts + identical warm-up (2026-12-12)
+
+Identical-engine controls (the same main.py and net as e1 and e2, 200
+games, 100 ms) should land near 0 ± ~22 Elo. They did not:
+
+| control | before (one process each, whole match) | after (`--restart-every 10` + warm-up) |
+|---|---|---|
+| book seed 1 | **−106** (−151..−63) | −5 (−49..+38) |
+| book seed 2 | +10 (−31..+52) | −10 (−53..+32) |
+| book seed 3 | **−56** (−102..−12) | +30 (−12..+72) |
+| earlier control (Syzygy run) | +44 (+2..+86) | — |
+| instrumented 100 games | e1 process 16% faster all match | speed ratio 1.00 (blocks 0.97–1.04); −53 (−117..+9) |
+
+Cause: PyPy compiles each process's hot code from the positions it sees
+first; two processes of the same engine that warmed up differently ran
+~15% apart for their whole life (a fresh-process benchmark with identical
+warm-ups showed only ±3–5%). Which slot got the faster process varied per
+match, so every match carried a hidden extra error of roughly ±60 Elo
+(not a fixed e1 bias). Fix (match.py and tournament.py): both engines
+run the same node-limited warm-up after every start and restart every
+10 games. All matches before this fix (#1–42) carry that extra error;
+pooled two-batch results (v1.9 +62, v1.10 +115) are large enough to
+stand, narrow single-batch ones less so.
+
+### v1.11: time management (2026-12-12)
+
+The engine used ~46 ms of a 100 ms move (half-limit stop rule, discarded
+aborted iterations, 50 ms MoveOverhead). Fixed (see ROADMAP U5); same
+v1.10 net on both sides; restart-corrected match.py. #43 batches were cut
+short by container restarts (games completed before each restart).
+
+| # | Date | Candidate | Baseline | Games | Result (W-L-D) | Elo (95% CI) | LOS | Verdict | Action taken |
+|---|------|-----------|----------|-------|----------------|--------------|-----|---------|--------------|
+| 43 | 2026-12-12 | time management, 100 ms/move (book seeds 1 and 2) | dev tip before the fix | 137 (68+69) | 95-14-28 | **+236 (+181..+304)** | 100% | GAIN | — |
+| 44 | 2026-12-12 | same, 10+0.1 clock (tournament.py, 100 games) | dev tip before the fix | 100 | 41-28-31 | +45 (−11..+104) | 94% | positive, smaller as expected (unused clock time is not lost) | no time forfeits; shipped as **v1.11** |
+
+v1.11 = the v1.10 net + this fix. Releases up to v1.10 still waste half
+their time, so matches against them mostly measure this fix: compare
+future changes against v1.11.
+
 **Lessons:**
 1. **An eval's scale is part of its interface.** Search margins tuned for
    one eval silently mis-prune with another. Stockfish-labelled scores
@@ -241,6 +281,13 @@ times larger.
 6. **Data from the current net's own games beat more capacity and new
    inputs** (v1.10: +115 vs F128 −30 and K4 +85). Analyse games first
    (`analyze_games.py`), then fix what they show.
+7. **Control the instrument.** Identical-engine matches are a cheap
+   check that a measurement is fair; they exposed per-process JIT speed
+   luck worth ±60 Elo per match. Restart engines and warm them up
+   identically.
+8. **Check how the time is actually used.** A per-move wall-time log
+   showed under half of each move being searched — one of the largest
+   gain of the project came from using it.
 
 ## Decision rules
 
