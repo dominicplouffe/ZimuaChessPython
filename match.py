@@ -180,6 +180,23 @@ DRAW_ADJ_MIN_PLY = 100
 MATE_SCORE = 30000
 
 
+# Fixed warm-up run by every engine process after it starts. PyPy compiles
+# each process's hot code from the positions it happens to see first, and
+# two processes of the SAME engine that warmed up on different positions
+# were measured searching ~14% apart for a whole match (identical-engine
+# controls swung from -106 to +44 Elo). A node-limited warm-up does the
+# same work in every process whatever its speed, so all processes compile
+# from the same positions. Opening, middlegame and endgame positions.
+WARMUP_FENS = [
+    "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+    "r1bqkb1r/pppp1ppp/2n2n2/4p3/2B1P3/5N2/PPPP1PPP/RNBQK2R w KQkq - 4 4",
+    "r1bq1rk1/pp2bppp/2n1pn2/2pp4/3P4/2PBPN2/PP1N1PPP/R1BQ1RK1 w - - 0 8",
+    "r2q1rk1/1pp2ppp/p1np1n2/2b1p3/2B1P1b1/2PP1N2/PP1N1PPP/R1BQR1K1 w - - 0 9",
+    "8/5pk1/6p1/3R4/8/6P1/5PK1/3r4 w - - 0 40",
+]
+WARMUP_NODES = 20000
+
+
 class EngineProc:
     """One UCI engine subprocess."""
 
@@ -231,6 +248,16 @@ class EngineProc:
                 text = line[len("info string "):].strip()
                 if text not in self.info:
                     self.info.append(text)
+
+    def warm_up(self, nodes=WARMUP_NODES):
+        """Identical node-limited searches on WARMUP_FENS (see there)."""
+        if not nodes:
+            return
+        for fen in WARMUP_FENS:
+            self.send("position fen " + fen)
+            self.send("go nodes %d" % nodes)
+            self.read_until("bestmove", timeout=nodes / 1000.0 + 30)
+        self.new_game()
 
     def send(self, cmd):
         self.proc.stdin.write(cmd + "\n")
@@ -289,9 +316,12 @@ class EngineProc:
             except Exception:
                 self.proc.kill()
 
-    def restart(self):
+    def restart(self, warmup_nodes=WARMUP_NODES):
         self.quit()
         self.start()
+        self.warm_up(warmup_nodes)
+
+
 
 
 def play_game(white, black, opening_moves, max_plies):
@@ -419,6 +449,16 @@ def main():
     ap.add_argument("--book-seed", type=int, default=1,
                     help="seed for shuffling the opening book (vary between "
                          "matches so repeats don't replay the same subset)")
+    ap.add_argument("--restart-every", type=int, default=10,
+                    help="restart both engines every N games, at a "
+                         "colour-swapped pair boundary (default 10; 0 = "
+                         "never). Each engine process runs at its own "
+                         "JIT-dependent speed; restarting averages that "
+                         "out instead of tilting the whole match")
+    ap.add_argument("--warmup-nodes", type=int, default=WARMUP_NODES,
+                    help="node budget per position of the identical warm-up "
+                         "run after every engine start (default %d; 0 = "
+                         "no warm-up)" % WARMUP_NODES)
     ap.add_argument("--option1", action="append", default=[],
                     metavar="NAME=VALUE",
                     help="UCI option for e1, sent after uciok (repeatable), "
@@ -438,6 +478,11 @@ def main():
     options1 = parse_options(args.option1, "--option1")
     options2 = parse_options(args.option2, "--option2")
 
+    if args.restart_every < 0 or args.warmup_nodes < 0:
+        ap.error("--restart-every and --warmup-nodes must be >= 0")
+    # Restart only between colour-swapped pairs (an even game count), so
+    # both games of a pair are played by the same two processes.
+    restart_every = args.restart_every + (args.restart_every % 2)
     e2_path = args.e2 or newest_version()
     if not e2_path:
         sys.exit("no frozen versions found; create one with: python snapshot.py <ver>")
@@ -460,6 +505,8 @@ def main():
     try:
         e1.start()
         e2.start()
+        e1.warm_up(args.warmup_nodes)
+        e2.warm_up(args.warmup_nodes)
     except RuntimeError as exc:
         e1.quit()
         e2.quit()
@@ -468,6 +515,10 @@ def main():
         else ("movetime %dms" % args.movetime)
     print("match: %s (e1) vs %s (e2), %d games, %s" %
           (e1.name, e2.name, args.games // 2 * 2, budget), flush=True)
+    print("  engines restart every %s games; warm-up %s" % (
+        restart_every or "(never)",
+        "%d nodes x %d positions" % (args.warmup_nodes, len(WARMUP_FENS))
+        if args.warmup_nodes else "off"), flush=True)
     for tag, eng in (("e1", e1), ("e2", e2)):
         for name, value in eng.options:
             print("  %s %s: option %s = %s" % (tag, eng.name, name, value),
@@ -480,6 +531,9 @@ def main():
     t0 = time.time()
     try:
         for pair in range(args.games // 2):
+            if restart_every and pair and (2 * pair) % restart_every == 0:
+                e1.restart(args.warmup_nodes)
+                e2.restart(args.warmup_nodes)
             opening = book[pair % len(book)].split()
             for e1_is_white in (True, False):
                 white, black = (e1, e2) if e1_is_white else (e2, e1)
