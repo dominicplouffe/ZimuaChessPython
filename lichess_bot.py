@@ -8,6 +8,8 @@ Standard library only (Python 3.8+).  The engine runs as a UCI subprocess
     python3 lichess_bot.py --option SyzygyPath=~/syzygy
     python3 lichess_bot.py --challenge someuser --tc 3+2
     python3 lichess_bot.py --matchmaking         # also challenge online bots
+    python3 lichess_bot.py --book masters        # opening moves from the
+                                                 # Lichess opening explorer
     python3 lichess_bot.py --upgrade             # turn a fresh account
                                                  # into a BOT (irreversible)
 
@@ -19,6 +21,7 @@ API reference: https://lichess.org/api#tag/Bot
 """
 
 import argparse
+import collections
 import http.client
 import json
 import os
@@ -373,10 +376,287 @@ NET_ERRORS = (urllib.error.URLError, socket.timeout, ConnectionError,
 
 
 # ---------------------------------------------------------------------------
-# Minimal board: just enough to know the side to move, the move number and
-# to normalise king-takes-rook castling ("e1h1") to standard UCI ("e1g1").
-# No legality checks -- the server is the referee.
+# Opening book: the Lichess opening explorer (opt-in, --book)
 # ---------------------------------------------------------------------------
+
+DEFAULT_EXPLORER = "https://explorer.lichess.ovh"
+OFFICIAL_EXPLORER_HOST = "explorer.lichess.ovh"
+LOOPBACK_HOSTS = ("localhost", "127.0.0.1", "::1")
+BOOK_DBS = ("masters", "lichess")
+BOOK_SPEEDS = ("ultraBullet", "bullet", "blitz", "rapid", "classical",
+               "correspondence")
+BOOK_RATINGS = ("0", "1000", "1200", "1400", "1600", "1800", "2000", "2200",
+                "2500")
+BOOK_MOVES = 12           # moves=N asked from the explorer
+BOOK_CACHE_SIZE = 4096    # explorer answers kept per session (LRU)
+BOOK_MAX_FAILURES = 3     # consecutive failed lookups -> leave the book
+BOOK_MAX_BODY = 1 << 20   # bytes; explorer answers are a few KB
+BOOK_MIN_429_PAUSE = 60.0  # s at least after an explorer HTTP 429 (tests
+                           # shrink this; users cannot go below)
+BOOK_MAX_INFLIGHT = 4     # explorer requests still running after their
+                          # caller gave up waiting -> no new ones
+
+
+def explorer_token_allowed(url):
+    """The Lichess token may go only to the official explorer over https
+    (default port) or to a loopback test server -- never anywhere else."""
+    u = urllib.parse.urlsplit(url)
+    try:
+        port = u.port
+    except ValueError:
+        return False
+    if u.username is not None or u.password is not None:
+        return False
+    if u.scheme == "https" and u.hostname == OFFICIAL_EXPLORER_HOST and \
+            port in (None, 443):
+        return True
+    return u.scheme in ("http", "https") and u.hostname in LOOPBACK_HOSTS
+
+
+class BookUnavailable(Exception):
+    """kind: 'paused' (rate-limited back-off), 'disabled' (for the whole
+    session, e.g. login needed but no token may be sent), 'error' (this
+    lookup failed: timeout, HTTP error, malformed answer)."""
+
+    def __init__(self, kind, message):
+        Exception.__init__(self, message)
+        self.kind = kind
+
+
+class _AuthNeeded(Exception):
+    pass
+
+
+class Explorer:
+    """GET-only client for the Lichess opening explorer, shared by all games
+    of a session.  Requests go out anonymously; only if the explorer
+    answers 401 (or 403 asking for a login) is the request repeated with
+    the Lichess token -- and only when explorer_token_allowed(server) --
+    and from then on every request carries it.  Redirects are refused.
+    HTTP 429 pauses all lookups for `rate_limit_wait` seconds, at least
+    BOOK_MIN_429_PAUSE (the games use the engine meanwhile).  Answers are
+    cached (LRU) by URL.  Each lookup -- including a login retry -- runs on
+    a helper thread and the caller waits for it at most `timeout` seconds
+    (or the smaller budget it passes), so a slow or trickling explorer
+    never holds a game for longer than that."""
+
+    def __init__(self, server, token, log, timeout=2.0, rate_limit_wait=60.0,
+                 cache_size=BOOK_CACHE_SIZE, now=time.time):
+        self.server = server.rstrip("/")
+        self.token = token
+        self.log = log
+        self.timeout = timeout
+        self.rate_limit_wait = rate_limit_wait
+        self.cache_size = cache_size
+        self.now = now
+        self.token_ok = bool(token) and explorer_token_allowed(self.server)
+        self.use_token = False
+        self.disabled = None          # reason, once disabled for the session
+        self.paused_until = 0.0
+        self.cache = collections.OrderedDict()
+        self.lock = threading.Lock()
+        self.requests = 0
+        self.cache_hits = 0
+        self.inflight = 0
+        self.opener = urllib.request.build_opener(_NoRedirect())
+
+    @staticmethod
+    def path_for(db, moves, speeds=(), ratings=()):
+        q = [("play", ",".join(moves))]
+        if db == "lichess":
+            q += [("variant", "standard"), ("speeds", ",".join(speeds)),
+                  ("ratings", ",".join(ratings))]
+        q += [("moves", str(BOOK_MOVES)), ("topGames", "0")]
+        if db == "lichess":
+            q.append(("recentGames", "0"))
+        return "/%s?%s" % (db, urllib.parse.urlencode(q, safe=","))
+
+    def lookup(self, path, budget=None):
+        """The explorer's JSON answer (a dict with a 'moves' list) or
+        BookUnavailable.  Returns or raises within min(timeout, budget)
+        seconds whatever the explorer does."""
+        with self.lock:
+            if self.disabled:
+                raise BookUnavailable("disabled", self.disabled)
+            if path in self.cache:
+                self.cache.move_to_end(path)
+                self.cache_hits += 1
+                return self.cache[path]
+            if self.now() < self.paused_until:
+                raise BookUnavailable("paused", "explorer rate limit "
+                                      "back-off")
+            if self.inflight >= BOOK_MAX_INFLIGHT:
+                raise BookUnavailable("error", "earlier explorer requests "
+                                      "still pending")
+            self.inflight += 1
+            with_token = self.use_token
+        wait = self.timeout if budget is None else \
+            max(0.0, min(budget, self.timeout))
+        box = {}
+        done = threading.Event()
+
+        def work():
+            try:
+                box["data"] = self._fetch(path, with_token)
+            except BaseException as e:
+                box["err"] = e
+            finally:
+                with self.lock:
+                    self.inflight -= 1
+                done.set()
+
+        threading.Thread(target=work, name="explorer", daemon=True).start()
+        if not done.wait(wait):
+            # the helper thread finishes on its own (socket timeouts); a
+            # late answer still lands in the cache
+            raise BookUnavailable("error", "explorer answer too slow (no "
+                                  "answer within %gs)" % wait)
+        if "err" in box:
+            raise box["err"]
+        return box["data"]
+
+    def _fetch(self, path, with_token):
+        try:
+            data = self._get(path, with_token)
+        except _AuthNeeded:
+            if with_token:
+                self._disable("the explorer refused our token")
+            if not self.token_ok:
+                self._disable("the explorer requires a login, and the "
+                              "Lichess token is only sent to %s (or a "
+                              "localhost test server)" % DEFAULT_EXPLORER)
+            try:
+                data = self._get(path, True)
+            except _AuthNeeded:
+                self._disable("the explorer refused our token")
+            with self.lock:
+                if not self.use_token:
+                    self.use_token = True
+                    self.log("opening explorer requires a login: sending "
+                             "the Lichess token to %s from now on",
+                             self.server)
+        with self.lock:
+            self.cache[path] = data
+            while len(self.cache) > self.cache_size:
+                self.cache.popitem(last=False)
+        return data
+
+    def _disable(self, why):
+        with self.lock:
+            first = self.disabled is None
+            self.disabled = self.disabled or why
+        if first:
+            self.log("opening book disabled for this session: %s", why)
+        raise BookUnavailable("disabled", why)
+
+    def _get(self, path, with_token):
+        req = urllib.request.Request(self.server + path, headers={
+            "User-Agent": USER_AGENT, "Accept": "application/json"})
+        if with_token:
+            # never copied to a redirected request (redirects are refused
+            # anyway)
+            req.add_unredirected_header("Authorization",
+                                        "Bearer " + self.token)
+        with self.lock:
+            self.requests += 1
+        deadline = time.time() + self.timeout
+        try:
+            with self.opener.open(req, timeout=self.timeout) as r:
+                chunks, size = [], 0
+                while True:
+                    # (the caller stopped waiting already; this only ends
+                    # the helper thread early.  read1: one recv per call)
+                    if time.time() > deadline:
+                        raise socket.timeout("explorer answer too slow")
+                    c = r.read1(16384)
+                    if not c:
+                        break
+                    size += len(c)
+                    if size > BOOK_MAX_BODY:
+                        raise ValueError("explorer answer too large")
+                    chunks.append(c)
+            body = b"".join(chunks)
+        except urllib.error.HTTPError as e:
+            try:
+                text = e.read(4096).decode("utf-8", "replace")
+            except Exception:
+                text = ""
+            if e.code == 401 or (e.code == 403 and "login" in text.lower()):
+                raise _AuthNeeded()
+            if e.code == 429:
+                pause = max(self.rate_limit_wait, BOOK_MIN_429_PAUSE)
+                with self.lock:
+                    self.paused_until = self.now() + pause
+                self.log("opening explorer rate limit (HTTP 429): no book "
+                         "lookups for %gs", pause)
+                raise BookUnavailable("paused", "HTTP 429")
+            if 300 <= e.code < 400:
+                raise BookUnavailable("error", "HTTP %d: redirect refused"
+                                      % e.code)
+            raise BookUnavailable("error", "HTTP %d" % e.code)
+        except NET_ERRORS as e:
+            raise BookUnavailable("error", "network error: %s" % (
+                e if str(e) else type(e).__name__))
+        try:
+            data = json.loads(body.decode("utf-8"))
+        except ValueError:
+            raise BookUnavailable("error", "malformed JSON")
+        if not isinstance(data, dict) or \
+                not isinstance(data.get("moves", []), list):
+            raise BookUnavailable("error", "unexpected JSON")
+        return data
+
+
+def book_candidates(data, min_games):
+    """[(uci, games)] of the explorer moves played at least min_games
+    times, most played first."""
+    out = []
+    for m in (data or {}).get("moves") or []:
+        if not isinstance(m, dict) or not isinstance(m.get("uci"), str):
+            continue
+        counts = [m.get(k) or 0 for k in ("white", "draws", "black")]
+        # whole, non-negative counts only: json.loads gives floats for
+        # 1e999 / Infinity (int() of those overflows), and bools are ints
+        if not all(isinstance(v, int) and not isinstance(v, bool) and
+                   v >= 0 for v in counts):
+            continue
+        n = sum(counts)
+        if n >= max(1, min_games):
+            out.append((m["uci"], n))
+    out.sort(key=lambda c: -c[1])
+    return out
+
+
+def pick_book_move(cands, how, rng):
+    """'best': the most played move; 'weighted': random, with probability
+    proportional to the number of games."""
+    if not cands:
+        return None
+    if how == "best":
+        return cands[0]
+    total = sum(n for _, n in cands)
+    x = rng.random() * total
+    for c in cands:
+        x -= c[1]
+        if x < 0:
+            return c
+    return cands[-1]
+
+
+# ---------------------------------------------------------------------------
+# Minimal board: knows the side to move, the move number, normalises
+# king-takes-rook castling ("e1h1") to standard UCI ("e1g1") and can list
+# the legal moves (used only to check opening-book moves before posting
+# them; for the opponent's moves the server is the referee).
+# ---------------------------------------------------------------------------
+
+KNIGHT_STEPS = ((1, 2), (2, 1), (2, -1), (1, -2), (-1, -2), (-2, -1),
+                (-2, 1), (-1, 2))
+KING_STEPS = ((1, 0), (1, 1), (0, 1), (-1, 1), (-1, 0), (-1, -1), (0, -1),
+              (1, -1))
+ROOK_DIRS = ((1, 0), (-1, 0), (0, 1), (0, -1))
+BISHOP_DIRS = ((1, 1), (1, -1), (-1, 1), (-1, -1))
+
 
 class MiniBoard:
     def __init__(self, fen=START_FEN):
@@ -392,11 +672,22 @@ class MiniBoard:
                 self.sq[rank * 8 + file] = ch
                 file += 1
         self.white_to_move = len(parts) < 2 or parts[1] == "w"
+        castling = parts[2] if len(parts) > 2 else "-"
+        self.castling = "".join(c for c in "KQkq" if c in castling)
         self.ep = parts[3] if len(parts) > 3 else "-"
         try:
             self.fullmove = int(parts[5]) if len(parts) > 5 else 1
         except ValueError:
             self.fullmove = 1
+
+    def copy(self):
+        b = MiniBoard.__new__(MiniBoard)
+        b.sq = list(self.sq)
+        b.white_to_move = self.white_to_move
+        b.castling = self.castling
+        b.ep = self.ep
+        b.fullmove = self.fullmove
+        return b
 
     @staticmethod
     def idx(name):
@@ -409,12 +700,15 @@ class MiniBoard:
     def push(self, uci):
         """Applies a move; returns it in standard UCI form."""
         frm, to = self.idx(uci[0:2]), self.idx(uci[2:4])
+        if not (0 <= frm < 64 and 0 <= to < 64):
+            raise ValueError("bad move %r" % uci)
         promo = uci[4:5]
         piece = self.sq[frm]
         if piece is None:
             raise ValueError("no piece on %s for move %s" % (uci[0:2], uci))
         white = piece.isupper()
         target = self.sq[to]
+        self.ep = "-"
         if piece in "Kk" and target == ("R" if white else "r"):
             # king takes own rook = castling; convert to king two squares
             kto = frm - frm % 8 + (6 if to > frm else 2)
@@ -430,13 +724,164 @@ class MiniBoard:
         else:
             if piece in "Pp" and frm % 8 != to % 8 and target is None:
                 self.sq[to - 8 if white else to + 8] = None  # en passant
+            if piece in "Pp" and abs(to - frm) == 16:
+                self.ep = self.name((frm + to) // 2)
             self.sq[frm] = None
             self.sq[to] = (promo.upper() if white else promo.lower()) \
                 if promo else piece
+        if self.castling:
+            lost = ""
+            if piece == "K":
+                lost += "KQ"
+            elif piece == "k":
+                lost += "kq"
+            for s, right in ((0, "Q"), (7, "K"), (56, "q"), (63, "k")):
+                if s in (frm, to):
+                    lost += right
+            self.castling = "".join(c for c in self.castling
+                                    if c not in lost)
         if not self.white_to_move:
             self.fullmove += 1
         self.white_to_move = not self.white_to_move
         return uci
+
+    def normalize(self, uci):
+        """Standard UCI for a move given in either castling notation."""
+        if len(uci) < 4:
+            return uci
+        frm, to = self.idx(uci[0:2]), self.idx(uci[2:4])
+        if not (0 <= frm < 64 and 0 <= to < 64):
+            return uci
+        piece = self.sq[frm]
+        if piece in ("K", "k") and \
+                self.sq[to] == ("R" if piece == "K" else "r"):
+            return uci[0:2] + self.name(frm - frm % 8 +
+                                        (6 if to > frm else 2))
+        return uci
+
+    def attacked(self, i, by_white):
+        """Is square i attacked by the given side?"""
+        f, r = i % 8, i // 8
+
+        def at(ff, rr):
+            return self.sq[rr * 8 + ff] if 0 <= ff < 8 and 0 <= rr < 8 \
+                else None
+        pr = r - 1 if by_white else r + 1
+        pawn = "P" if by_white else "p"
+        if at(f - 1, pr) == pawn or at(f + 1, pr) == pawn:
+            return True
+        knight, king = ("N", "K") if by_white else ("n", "k")
+        for df, dr in KNIGHT_STEPS:
+            if at(f + df, r + dr) == knight:
+                return True
+        for df, dr in KING_STEPS:
+            if at(f + df, r + dr) == king:
+                return True
+        for dirs, pieces in ((ROOK_DIRS, "RQ"), (BISHOP_DIRS, "BQ")):
+            if not by_white:
+                pieces = pieces.lower()
+            for df, dr in dirs:
+                ff, rr = f + df, r + dr
+                while 0 <= ff < 8 and 0 <= rr < 8:
+                    p = self.sq[rr * 8 + ff]
+                    if p is not None:
+                        if p in pieces:
+                            return True
+                        break
+                    ff, rr = ff + df, rr + dr
+        return False
+
+    def _pseudo_moves(self):
+        white = self.white_to_move
+        own = str.isupper if white else str.islower
+        ep = self.idx(self.ep) if self.ep not in ("-", "") and \
+            len(self.ep) == 2 else -1
+        out = []
+        for i, p in enumerate(self.sq):
+            if p is None or not own(p):
+                continue
+            f, r = i % 8, i // 8
+            kind = p.upper()
+
+            def add(j):
+                out.append(self.name(i) + self.name(j))
+            if kind == "P":
+                d = 1 if white else -1
+                last = 7 if white else 0
+                start = 1 if white else 6
+
+                def add_pawn(j):
+                    if j // 8 == last:
+                        for q in "qrbn":
+                            out.append(self.name(i) + self.name(j) + q)
+                    else:
+                        add(j)
+                one = i + 8 * d
+                if 0 <= one < 64 and self.sq[one] is None:
+                    add_pawn(one)
+                    two = i + 16 * d
+                    if r == start and self.sq[two] is None:
+                        add(two)
+                for df in (-1, 1):
+                    ff, rr = f + df, r + d
+                    if not (0 <= ff < 8 and 0 <= rr < 8):
+                        continue
+                    j = rr * 8 + ff
+                    t = self.sq[j]
+                    if (t is not None and not own(t)) or j == ep:
+                        add_pawn(j)
+            elif kind in "NK":
+                for df, dr in (KNIGHT_STEPS if kind == "N" else KING_STEPS):
+                    ff, rr = f + df, r + dr
+                    if 0 <= ff < 8 and 0 <= rr < 8:
+                        t = self.sq[rr * 8 + ff]
+                        if t is None or not own(t):
+                            add(rr * 8 + ff)
+            else:
+                dirs = {"R": ROOK_DIRS, "B": BISHOP_DIRS,
+                        "Q": ROOK_DIRS + BISHOP_DIRS}[kind]
+                for df, dr in dirs:
+                    ff, rr = f + df, r + dr
+                    while 0 <= ff < 8 and 0 <= rr < 8:
+                        t = self.sq[rr * 8 + ff]
+                        if t is None or not own(t):
+                            add(rr * 8 + ff)
+                        if t is not None:
+                            break
+                        ff, rr = ff + df, rr + dr
+        # castling (standard chess: king on e1/e8, rooks in the corners)
+        home = 0 if white else 56
+        king, rook = ("K", "R") if white else ("k", "r")
+        rights = "".join(c for c in self.castling if c.isupper() == white)
+        rights = rights.upper()
+        if self.sq[home + 4] == king and \
+                not self.attacked(home + 4, not white):
+            if "K" in rights and self.sq[home + 7] == rook and \
+                    self.sq[home + 5] is None and self.sq[home + 6] is None \
+                    and not self.attacked(home + 5, not white):
+                out.append(self.name(home + 4) + self.name(home + 6))
+            if "Q" in rights and self.sq[home] == rook and \
+                    self.sq[home + 1] is None and self.sq[home + 2] is None \
+                    and self.sq[home + 3] is None and \
+                    not self.attacked(home + 3, not white):
+                out.append(self.name(home + 4) + self.name(home + 2))
+        return out
+
+    def legal_moves(self):
+        """Legal moves in standard UCI (castling as e1g1)."""
+        white = self.white_to_move
+        king = "K" if white else "k"
+        out = []
+        for m in self._pseudo_moves():
+            b = self.copy()
+            b.push(m)
+            try:
+                k = b.sq.index(king)
+            except ValueError:
+                return []   # no king: not a real chess position
+            if not b.attacked(k, not white):
+                out.append(m)
+        return out
 
 
 # ---------------------------------------------------------------------------
@@ -741,6 +1186,13 @@ class Game(threading.Thread):
         # nothing changes, re-posted by _timers.  {ply, move, kind, tries,
         # at, summary}
         self.inflight = None
+        # opening book (--book): on for standard games from the initial
+        # position until the ply limit, an out-of-book position or
+        # BOOK_MAX_FAILURES failed lookups in a row
+        self.book_on = False
+        self.book_failures = 0
+        self.book_low_clock_logged = False
+        self.book_moves = 0
 
     # -- stream reader (own thread; reconnects) --
     def _reader(self):
@@ -862,6 +1314,10 @@ class Game(threading.Thread):
         state = ev.get("state") or {}
         if not self.greeted:
             self.greeted = True
+            variant = (ev.get("variant") or {}).get("key", "standard")
+            self.book_on = (self.bot.book is not None and
+                            self.initial_fen == START_FEN and
+                            variant == "standard")
             clock = ev.get("clock") or {}
             tc = ("%g+%g" % (clock.get("initial", 0) / 60000.0,
                              clock.get("increment", 0) / 1000.0)) \
@@ -934,6 +1390,8 @@ class Game(threading.Thread):
         except (ValueError, IndexError) as e:
             self.log("[%s] could not replay move list (%s); passing it "
                      "to the engine as is", self.id, e)
+            if self.book_on:
+                self._leave_book("move list not understood")
         n = len(moves)
         if n < self.latest_ply:
             return  # stale (e.g. a delayed state from before a reconnect)
@@ -962,7 +1420,8 @@ class Game(threading.Thread):
         opp_offers = state.get("bdraw" if we_white else "wdraw")
         if opp_offers and self.draw_answered_ply != n:
             self.draw_answered_ply = n
-            accept = (self.last_score is not None and
+            # unknown score (book moves have none): decline
+            accept = (self.last_score is not None and not self.book_on and
                       board.fullmove > self.args.draw_after_move and
                       abs(self.last_score) <= self.args.draw_accept_cp)
             self.log("[%s] opponent offers a draw at move %d (our last "
@@ -982,6 +1441,20 @@ class Game(threading.Thread):
 
     def _play(self, state, moves, board, received, n):
         we_white = self.color == "white"
+        our_ms = int(state.get("wtime" if we_white else "btime", 60000)) - \
+            int((time.time() - received) * 1000)
+        book = self._book_move(moves, board, our_ms, n)
+        if book is not None:
+            move, games = book
+            self.last_score = None   # no engine score: draws are declined
+            self.book_moves += 1
+            summary = ("[%s] %d%s %s  book: %s (%s, %d games, %s)  clock %s"
+                       % (self.id, board.fullmove, "." if we_white else
+                          "...", move, move, self.args.book, games,
+                          self.args.book_pick, fmt_clock(our_ms)))
+            self._send_move(move, n, summary)
+            return
+        # (after a book lookup: its time counts against our clock)
         lag = int((time.time() - received) * 1000)
         wtime = int(state.get("wtime", 60000))
         btime = int(state.get("btime", 60000))
@@ -1028,6 +1501,9 @@ class Game(threading.Thread):
                                  info.get("depth", "?"), fmt_score(info),
                                  info.get("elapsed", 0.0),
                                  info.get("nodes", "?"), fmt_clock(our_ms)))
+        self._send_move(move, n, summary)
+
+    def _send_move(self, move, n, summary):
         # From here on this ply counts as played: never search it again.
         self.moved_ply = n
         err, kind = self._post_move(move)
@@ -1039,6 +1515,72 @@ class Game(threading.Thread):
         self.inflight = {"ply": n, "move": move, "kind": kind, "tries": 1,
                          "at": time.time() + MOVE_RETRY_DELAY,
                          "summary": summary}
+
+    def _leave_book(self, why):
+        self.book_on = False
+        self.log("[%s] leaving the opening book after %d book move(s): %s; "
+                 "engine from now on", self.id, self.book_moves, why)
+
+    def _book_failed(self, why):
+        self.book_failures += 1
+        self.log("[%s] book lookup failed (%s): engine move", self.id, why)
+        if self.book_failures >= BOOK_MAX_FAILURES:
+            self._leave_book("%d failed lookups in a row"
+                             % self.book_failures)
+
+    def _book_move(self, moves, board, our_ms, n):
+        """(move, games) from the opening explorer, or None: the engine
+        plays this move.  Never raises."""
+        if not self.book_on:
+            return None
+        a = self.args
+        if n >= a.book_max_ply:
+            self._leave_book("ply limit %d (--book-max-ply)" % a.book_max_ply)
+            return None
+        if our_ms < a.book_min_clock * 1000:
+            if not self.book_low_clock_logged:
+                self.book_low_clock_logged = True
+                self.log("[%s] clock below %gs: no book lookups while it "
+                         "stays that low", self.id, a.book_min_clock)
+            return None
+        book = self.bot.book
+        try:
+            # one lookup (login retry included) costs at most
+            # --book-timeout and at most a tenth of our remaining clock
+            data = book.lookup(Explorer.path_for(
+                a.book, moves, a.book_speed_list, a.book_rating_list),
+                budget=our_ms / 10000.0)
+        except BookUnavailable as e:
+            if e.kind == "disabled":
+                self._leave_book(str(e))
+            elif e.kind == "error":
+                self._book_failed(str(e))
+            return None   # 'paused': engine until the back-off is over
+        except Exception as e:   # never let the book cost a move
+            self._book_failed("internal error %r" % e)
+            return None
+        try:
+            pick = pick_book_move(book_candidates(data, a.book_min_games),
+                                  a.book_pick, self.bot.book_rng)
+        except Exception as e:
+            self._book_failed("unusable explorer answer %r" % e)
+            return None
+        if pick is None:
+            self._leave_book("no explorer move with at least %d games"
+                             % a.book_min_games)
+            return None
+        uci, games = pick
+        try:
+            move = board.normalize(uci)
+            legal = move in board.legal_moves()
+        except Exception:
+            legal = False
+        if not legal:
+            self._book_failed("explorer move %r is not legal here"
+                              % uci[:10])
+            return None
+        self.book_failures = 0
+        return move, games
 
     def _retry_move(self):
         """The newest game state still shows our turn at the ply of a move
@@ -1754,6 +2296,14 @@ class Bot:
         self.challenges = queue.Queue()
         self.challenges_open = 0  # queued or being answered
         self.mm = None            # Matchmaker with --matchmaking
+        # opening book (--book): one explorer client (cache, rate-limit
+        # back-off, token decision) shared by all games
+        self.book = None
+        self.book_rng = random.Random()
+        if getattr(args, "book", "none") != "none":
+            self.book = Explorer(args.explorer_server, api.token, log,
+                                 timeout=args.book_timeout,
+                                 rate_limit_wait=args.book_rate_limit_wait)
 
     # -- setup --
     def check_account(self):
@@ -2086,6 +2636,15 @@ class Bot:
                  "humans+bots" if self.policy.humans and self.policy.bots
                  else ("bots only" if self.policy.bots else "humans only"),
                  self.args.max_games)
+        if self.book:
+            a = self.args
+            self.log("opening book: %s database via %s%s; until ply %d, "
+                     "moves with >= %d games, %s pick, %gs timeout",
+                     a.book, self.book.server,
+                     " (speeds %s, ratings %s)" % (",".join(
+                         a.book_speed_list), ",".join(a.book_rating_list))
+                     if a.book == "lichess" else "", a.book_max_ply,
+                     a.book_min_games, a.book_pick, a.book_timeout)
         threading.Thread(target=self._event_reader, daemon=True,
                          name="events").start()
         threading.Thread(target=self._challenge_worker, daemon=True,
@@ -2163,6 +2722,32 @@ def parse_options(entries):
     return out
 
 
+def check_book_args(args):
+    """Validates the --book* flags; sets book_speed_list/rating_list."""
+    def items(text, allowed, flag):
+        out = [x.strip() for x in text.split(",") if x.strip()]
+        bad = [x for x in out if x not in allowed]
+        if bad or not out:
+            raise ValueError("%s: %s (allowed: %s)" % (
+                flag, ", ".join(bad) or "empty", ",".join(allowed)))
+        return out
+    args.book_speed_list = items(args.book_speeds, BOOK_SPEEDS,
+                                 "--book-speeds")
+    args.book_rating_list = items(args.book_ratings, BOOK_RATINGS,
+                                  "--book-ratings")
+    if args.book_max_ply < 0 or args.book_min_games < 0 or \
+            args.book_min_clock < 0 or args.book_rate_limit_wait < 0:
+        raise ValueError("--book-* values must not be negative")
+    if not args.book_timeout > 0:
+        raise ValueError("--book-timeout must be positive")
+    u = urllib.parse.urlsplit(args.explorer_server)
+    if not ((u.scheme == "https" and u.hostname) or
+            (u.scheme == "http" and u.hostname in LOOPBACK_HOSTS)):
+        raise ValueError("--explorer-server must be an https:// URL "
+                         "(http:// only for localhost), got %r"
+                         % args.explorer_server)
+
+
 def build_parser():
     p = argparse.ArgumentParser(
         prog="lichess_bot.py",
@@ -2237,6 +2822,55 @@ def build_parser():
                    help="chat message at game end (default %(default)r)")
     g.add_argument("--no-chat", action="store_true",
                    help="never write in the game chat")
+    g = p.add_argument_group(
+        "opening book (optional)",
+        "Play the first moves from the Lichess opening explorer instead of "
+        "searching. Only for standard games from the initial position; any "
+        "explorer problem (timeout, error, rate limit, illegal move) just "
+        "means the engine plays that move.")
+    g.add_argument("--book", choices=("none",) + BOOK_DBS, default="none",
+                   help="explorer database: masters (OTB master games) or "
+                   "lichess (Lichess games, see --book-speeds/"
+                   "--book-ratings); default %(default)s = no book")
+    g.add_argument("--book-max-ply", type=int, default=20, metavar="N",
+                   help="use the book only while fewer than N plies have "
+                   "been played (default %(default)s)")
+    g.add_argument("--book-min-games", type=int, default=50, metavar="N",
+                   help="ignore explorer moves played fewer than N times; "
+                   "if no move is left, the game leaves the book (default "
+                   "%(default)s)")
+    g.add_argument("--book-pick", choices=("weighted", "best"),
+                   default="weighted",
+                   help="weighted: random move, probability proportional "
+                   "to its number of games; best: the most played move "
+                   "(default %(default)s)")
+    g.add_argument("--book-speeds", default="blitz,rapid,classical",
+                   metavar="LIST",
+                   help="--book lichess: game speeds (default %(default)s; "
+                   "from " + ",".join(BOOK_SPEEDS) + ")")
+    g.add_argument("--book-ratings", default="2000,2200,2500",
+                   metavar="LIST",
+                   help="--book lichess: rating groups (default "
+                   "%(default)s; from " + ",".join(BOOK_RATINGS) + ")")
+    g.add_argument("--book-timeout", type=float, default=2.0, metavar="SEC",
+                   help="longest wait for one explorer lookup, login "
+                   "retry included (default %(default)s s; at most a tenth "
+                   "of our clock); after 3 failed lookups in a row the game "
+                   "leaves the book")
+    g.add_argument("--book-min-clock", type=float, default=20.0,
+                   metavar="SEC",
+                   help="no book lookups while our clock is below SEC "
+                   "(default %(default)s)")
+    g.add_argument("--explorer-server", default=DEFAULT_EXPLORER,
+                   metavar="URL",
+                   help="opening explorer base URL (default %(default)s). "
+                   "The Lichess token is sent only if the explorer asks for "
+                   "a login, and only to the official explorer or a "
+                   "localhost server")
+    # test hook: pause after an explorer HTTP 429 (default 60 s; never
+    # below BOOK_MIN_429_PAUSE)
+    g.add_argument("--book-rate-limit-wait", type=float, default=60.0,
+                   help=argparse.SUPPRESS)
     g = p.add_argument_group("outgoing challenge (optional)")
     g.add_argument("--challenge", metavar="USERNAME",
                    help="send one challenge to USERNAME at startup (token "
@@ -2313,6 +2947,7 @@ def main(argv=None, environ=None, stdout=None, input_func=input,
         args.upgrade = True
     try:
         check_server_url(args.server)
+        check_book_args(args)
     except ValueError as e:
         log("error: %s", e)
         return 2

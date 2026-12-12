@@ -524,6 +524,7 @@ python3 lichess_bot.py --option SyzygyPath=~/syzygy     # with tablebases
 python3 lichess_bot.py --min-base 60 --max-base 900 --no-bots --log-file bot.log
 python3 lichess_bot.py --challenge SomeUser --tc 3+2    # also send one challenge
 python3 lichess_bot.py --matchmaking                    # also challenge online bots
+python3 lichess_bot.py --book masters                   # opening moves from the explorer
 ```
 
 `--option NAME=VALUE` (repeatable) sets UCI options, checked against the
@@ -579,7 +580,9 @@ depth, score, time used, nodes, clock.
   (max 60 s).
 - **Security**: the token is only sent to the `--server` host (https
   only; plain http just for localhost) and HTTP redirects are refused, so
-  it is never forwarded to another host.
+  it is never forwarded to another host. The one exception is the opt-in
+  opening book: if the opening explorer demands a login, the token is
+  also sent to exactly `https://explorer.lichess.ovh` (see below).
 
 **Stopping**: Ctrl+C (or SIGTERM) once = decline new challenges, finish
 the running games (and games of challenges already accepted whose game
@@ -691,6 +694,87 @@ case with the defaults (every bot declines at once): challenges 15 s,
 20 per hour (`--mm-max-per-hour`). Incoming challenges that the bot
 declines do not restart the `--mm-idle` wait.
 
+### Opening book (--book)
+
+Off by default. With `--book masters` or `--book lichess` the bot plays
+its first moves from the [Lichess opening
+explorer](https://lichess.org/analysis#explorer) instead of searching:
+before each of its moves it asks the explorer for the moves played in the
+current position, drops those played fewer than `--book-min-games` times,
+and picks one. That saves clock time in the opening and adds variety
+(Zimua has no book of its own and would otherwise play the same opening
+every game).
+
+```sh
+python3 lichess_bot.py --book masters                       # master games
+python3 lichess_bot.py --book lichess --book-ratings 2200,2500 \
+    --book-speeds blitz,rapid --book-max-ply 16
+python3 lichess_bot.py --book masters --book-pick best      # always the main line
+```
+
+| Flag | Default | Meaning |
+|------|---------|---------|
+| `--book {none,masters,lichess}` | `none` | explorer database: `masters` (over-the-board master games) or `lichess` (games played on Lichess) |
+| `--book-max-ply N` | 20 | use the book only while fewer than N plies (half-moves) have been played |
+| `--book-min-games N` | 50 | ignore moves played fewer than N times; if no move is left the game leaves the book for good |
+| `--book-pick weighted\|best` | `weighted` | `weighted`: random move, probability proportional to its number of games; `best`: the most played move. The result (score) of a move is not used |
+| `--book-speeds LIST` | `blitz,rapid,classical` | `--book lichess` only: game speeds (`ultraBullet,bullet,blitz,rapid,classical,correspondence`) |
+| `--book-ratings LIST` | `2000,2200,2500` | `--book lichess` only: rating groups (`0,1000,1200,1400,1600,1800,2000,2200,2500`) |
+| `--book-timeout SEC` | 2 | longest wait for one explorer lookup (wall clock, a login retry included; also never more than a tenth of our remaining clock) |
+| `--book-min-clock SEC` | 20 | no lookups while our clock is below this |
+| `--explorer-server URL` | `https://explorer.lichess.ovh` | explorer base URL (https; plain http only for localhost, e.g. tests) |
+
+Each book move is logged as `1. e2e4  book: e2e4 (masters, 1234 games,
+weighted)  clock 2:59`.
+
+**When the book is used**: only in standard games that started from the
+initial position (never in "From Position" games), only while the ply is
+below `--book-max-ply` and our clock is at least `--book-min-clock`. The
+explorer's move is checked for legality in the current position (castling
+given as king-takes-rook, `e1h1`, is converted to `e1g1`) before it is
+posted.
+
+**Fallback — the book never costs a move**: any problem means the engine
+plays this move instead. A timeout, HTTP error, malformed answer or
+illegal move counts as a failure; after 3 failed lookups in a row the game
+leaves the book. If no explorer move reaches `--book-min-games` (out of
+book) the game leaves the book at once and stops querying. A lookup is
+abandoned after `--book-timeout` seconds of wall-clock time however the
+explorer behaves (even one that sends its answer a byte at a time); the
+engine then plays the move. HTTP 429 (rate limited) pauses all book
+lookups for 60 s (not configurable below that) — the engine plays
+meanwhile, no move waits for the explorer. Answers with non-numeric or
+non-finite game counts are ignored. Explorer answers are cached for the
+session (bounded, least recently used dropped first), so repeated
+openings cost no requests.
+
+**Draw offers while in book**: book moves have no engine score, so the
+score counts as unknown and draw offers are declined while the game is in
+book (and until the engine has searched a move after the book).
+
+**Token / login**: the bot asks the explorer anonymously first. Only if
+the explorer answers 401 (or 403 asking for a login — the explorer may
+require a Lichess login at times) does it repeat the request with
+`Authorization: Bearer <your token>`, and from then on it sends the token
+with every explorer request of the session (no anonymous attempt each
+move). The token goes **only** to exactly `https://explorer.lichess.ovh`
+(default port) or to a localhost test server, never to any other
+`--explorer-server`; redirects are refused, so it can never follow one to
+another host. If a login is needed but the token may not be sent, or the
+explorer rejects it, the book is switched off for the session (logged
+once) and the engine plays. The token is never logged.
+
+**Explorer API assumptions** (tested only against a local fake,
+`tests_support/fake_explorer.py`): `GET /masters?play=<UCI moves,
+comma-separated>&moves=12&topGames=0` and `GET
+/lichess?play=...&variant=standard&speeds=...&ratings=...&moves=12&topGames=0&recentGames=0`
+answer JSON `{"white", "draws", "black", "moves": [{"uci", "san",
+"white", "draws", "black", ...}, ...]}`; a move's number of games is
+`white + draws + black`; `play` accepts standard UCI castling (`e1g1`);
+the explorer may answer `uci` for castling as `e1h1` (handled); it answers
+HTTP 429 when rate limiting. The explorer's usage limits are Lichess's to
+set: keep `--book-max-ply` modest, and the cache keeps repeat traffic low.
+
 ### Recommended time controls
 
 Zimua is a Python engine (~2-3 plies shallower than C engines at the same
@@ -772,7 +856,7 @@ weakens the bot's play and skews the measurements.
   `challengeCanceled`; Lichess echoes our own challenge on the event
   stream as a `challenge` event (ignored); speeds use Lichess's estimated
   duration `limit + 40 × increment`; bots cannot play ultraBullet.
-- Tests: `python3 tests_lichess.py` (no network, about a minute; uses an instant
+- Tests: `python3 tests_lichess.py` (no network, about 1.5 minutes; uses an instant
   fake UCI engine, and python-chess as move referee when installed).
 
 ## Tests
@@ -780,7 +864,8 @@ weakens the bot's play and skews the measurements.
 ```sh
 python tests.py           # full suite (~2-3 min)
 python tests.py --quick   # skips the deepest perft counts (~20 s)
-python3 tests_lichess.py  # lichess_bot.py against a local fake server (~50 s)
+python3 tests_lichess.py  # lichess_bot.py against local fake servers (~1.5 min)
+python3 tests_lichess.py book mm  # only tests whose name contains 'book' or 'mm'
 ```
 
 The suite verifies:
