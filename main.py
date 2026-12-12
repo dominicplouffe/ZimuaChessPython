@@ -1609,6 +1609,7 @@ class Searcher:
     def __init__(self):
         self.tt = {}
         self.tt_limit = 512 * 1024 * 1024 // self.TT_ENTRY_BYTES
+        self.root_partial = None  # (move, score) completed in this iteration
         self.stop = False
         self.nodes = 0
         self.seldepth = 0
@@ -1789,7 +1790,7 @@ class Searcher:
 
     def qsearch(self, pos, alpha, beta, ply):
         self.nodes += 1
-        if self.nodes & 1023 == 0:
+        if self.nodes & 255 == 0:
             self.check_limits()
         if ply > self.seldepth:
             self.seldepth = ply
@@ -1839,7 +1840,7 @@ class Searcher:
 
     def negamax(self, pos, depth, alpha, beta, ply, allow_null):
         self.nodes += 1
-        if self.nodes & 1023 == 0:
+        if self.nodes & 255 == 0:
             self.check_limits()
 
         in_check = pos.in_check()
@@ -2047,6 +2048,9 @@ class Searcher:
                 iter_best = m
             if score > alpha:
                 alpha = score
+                # A completed search that beat alpha: usable even if the
+                # rest of this iteration is aborted (see search()).
+                self.root_partial = (m, score)
         return iter_best, iter_score
 
     def pv_line(self, pos, first_move, max_len):
@@ -2073,8 +2077,19 @@ class Searcher:
         return line
 
     def search(self, pos, max_depth=MAX_PLY, time_limit=None, node_limit=None,
-               info=True):
-        """Iterative deepening search.  Returns (best_move, score)."""
+               info=True, soft_limit=-1.0):
+        """Iterative deepening search.  Returns (best_move, score).
+
+        time_limit is the hard limit (seconds): the search is aborted when
+        it runs out.  soft_limit is when to stop STARTING new iterations:
+        None = keep iterating until the hard limit (fixed time per move,
+        where unused time is lost anyway); a number = that many seconds;
+        the default (-1) keeps the old rule of half the hard limit.  An
+        aborted iteration is not wasted: if any root move's search in it
+        completed with a score above the window's alpha (the previous best
+        move is searched first), the best such move is played."""
+        if soft_limit is not None and soft_limit < 0:
+            soft_limit = time_limit * 0.5 if time_limit is not None else None
         self.stop = False
         self.nodes = 0
         self.seldepth = 0
@@ -2166,6 +2181,7 @@ class Searcher:
             else:
                 alpha, beta = -INF, INF
 
+            self.root_partial = None
             try:
                 while True:
                     iter_best, iter_score = self._root_search(
@@ -2177,7 +2193,6 @@ class Searcher:
                     else:
                         break
             except TimeUp:
-                # Discard the partial iteration; keep the last full result.
                 # Take back the moves (and null moves) the aborted search
                 # left on the board so the caller gets its position back.
                 undo = pos.undo
@@ -2186,6 +2201,30 @@ class Searcher:
                         pos.unmake_null()
                     else:
                         pos.unmake()
+                # Keep what the aborted iteration did complete: the best
+                # root move whose search finished above alpha (the previous
+                # best is searched first, so this is deeper information).
+                partial = self.root_partial
+                if partial is not None:
+                    best_move, best_score = partial
+                    if info:
+                        elapsed = time.time() - start
+                        out = best_score
+                        if tb_score is not None and abs(out) <= MATE_BOUND:
+                            out = tb_score
+                        if abs(out) > MATE_BOUND:
+                            mate_in = (MATE - abs(out) + 1) // 2
+                            score_str = "score mate %d" % (
+                                mate_in if out > 0 else -mate_in)
+                        else:
+                            score_str = "score cp %d" % out
+                        print("info depth %d seldepth %d %s nodes %d nps %d "
+                              "time %d pv %s" % (
+                                  depth, max(self.seldepth, depth),
+                                  score_str, self.nodes,
+                                  int(self.nodes / max(elapsed, 0.001)),
+                                  int(elapsed * 1000),
+                                  move_to_uci(best_move)), flush=True)
                 break
 
             best_move = iter_best
@@ -2219,8 +2258,10 @@ class Searcher:
             # A forced mate found: no point searching deeper.
             if abs(best_score) > MATE_BOUND:
                 break
-            # Don't start an iteration we almost certainly can't finish.
-            if time_limit is not None and elapsed > time_limit * 0.5:
+            # Stop starting iterations past the soft limit (None: use the
+            # whole hard limit; aborted iterations keep their completed
+            # root moves, so starting one late is not wasted).
+            if soft_limit is not None and elapsed > soft_limit:
                 break
             if len(legal) == 1 and time_limit is not None:
                 break
@@ -2243,7 +2284,7 @@ class UCIEngine:
         self.searcher = Searcher()
         self.search_thread = None
         self.think_time = 0        # ThinkTime option (seconds); 0 = disabled
-        self.move_overhead = 0.05  # seconds reserved for I/O latency
+        self.move_overhead = 0.02  # seconds reserved for I/O latency
         self.eval_file = DEFAULT_EVALFILE  # EvalFile option
         self.use_nnue = True               # UseNNUE option
         self.eval_note_pending = False     # report eval choice at isready
@@ -2333,7 +2374,47 @@ class UCIEngine:
     # -- time management -------------------------------------------------------
 
     def allocate_time(self, params):
-        """Return the time limit in seconds for this search, or None."""
+        """Return the hard time limit in seconds for this search, or None
+        (see allocate_times for the soft limit)."""
+        return self.allocate_times(params)[0]
+
+    def allocate_times(self, params):
+        """Return (hard, soft) time limits in seconds for this search.
+
+        Fixed time per move (movetime, ThinkTime): hard = the time, soft =
+        None -- unused time is lost, so iterate until the deadline.
+        Clock (wtime/btime): a target of remaining/movestogo + 0.75 inc
+        (capped at a quarter of the remaining time); no new iteration is
+        started after 0.6 x target, and the search is aborted at
+        min(3 x target, 0.35 x remaining). Unused time carries over to
+        later moves."""
+        if params.get("infinite"):
+            return None, None
+        if self.think_time > 0:
+            return self.think_time, None
+        if "movetime" in params:
+            return max(0.05, params["movetime"] / 1000.0
+                       - self.move_overhead), None
+
+        my_time = params.get("wtime" if self.pos.side == WHITE else "btime")
+        my_inc = params.get("winc" if self.pos.side == WHITE else "binc", 0)
+        if my_time is not None:
+            remaining = my_time / 1000.0
+            inc = my_inc / 1000.0
+            movestogo = params.get("movestogo", 30)
+            target = remaining / max(movestogo, 1) + inc * 0.75
+            target = min(target, remaining * 0.25)
+            hard = min(target * 3.0, remaining * 0.35)
+            hard = max(0.05, hard - self.move_overhead)
+            soft = max(0.02, min(target * 0.6, hard))
+            return hard, soft
+
+        if "depth" in params or "nodes" in params:
+            return None, None
+        return 5.0, None  # bare "go"
+
+    def allocate_time_legacy(self, params):
+        """The pre-1.11 single limit (kept for reference/tests)."""
         if params.get("infinite"):
             return None
         if self.think_time > 0:
@@ -2368,7 +2449,7 @@ class UCIEngine:
               flush=True)
         print("option name ThinkTime type spin default 0 min 0 max 3600",
               flush=True)
-        print("option name MoveOverhead type spin default 50 min 0 max 5000",
+        print("option name MoveOverhead type spin default 20 min 0 max 5000",
               flush=True)
         print("option name EvalFile type string default %s"
               % (DEFAULT_EVALFILE or "<empty>"), flush=True)
@@ -2472,7 +2553,7 @@ class UCIEngine:
                 i += 1
 
         self.wait_for_search()
-        time_limit = self.allocate_time(params)
+        time_limit, soft_limit = self.allocate_times(params)
         max_depth = params.get("depth", MAX_PLY)
         node_limit = params.get("nodes")
 
@@ -2485,7 +2566,8 @@ class UCIEngine:
             try:
                 move, _ = self.searcher.search(
                     self.pos, max_depth=max_depth,
-                    time_limit=time_limit, node_limit=node_limit)
+                    time_limit=time_limit, node_limit=node_limit,
+                    soft_limit=soft_limit)
             except Exception as exc:  # never die silently mid-game
                 print("info string search error: %s" % exc, flush=True)
                 undo = self.pos.undo
