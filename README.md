@@ -35,6 +35,20 @@ games each), then cross-check against CCRL-rated engines.
 See [ROADMAP.md](ROADMAP.md) for the current-state assessment and the
 prioritized improvement backlog.
 
+**What's in this repository**
+
+| Tool | What it is for |
+|---|---|
+| `main.py` | The engine (development tip); frozen releases in `versions/` ([Versions and match testing](#versions-and-match-testing)) |
+| `nnue/` | Neural-network pipeline: self-play data, Stockfish labels, training ([Neural-network evaluation](#neural-network-evaluation-nnue), `nnue/README.md`) |
+| `match.py` | Two-engine matches with an Elo verdict — the gate for every change |
+| `tournament.py` / `tournament.sh` | Round-robin tournaments on a real clock with a live web viewer ([Tournaments](#tournaments-with-live-web-viewer)) |
+| `analyze_games.py` | Stockfish analysis of Zimua's games: error rates by phase/bucket and their causes ([Game analysis](#game-analysis-analyze_gamespy)) |
+| `puzzles.py` | Lichess puzzles as a tactics test, with an estimated puzzle rating ([Puzzles](#puzzles-puzzlespy)) |
+| `lichess_bot.py` | Play on lichess.org as a BOT account, with matchmaking and an opening book ([Playing on Lichess](#playing-on-lichess-lichess_botpy)) |
+| `tests.py`, `tests_lichess.py` | Correctness tests ([Tests](#tests)) |
+| `matches/README.md` | The ledger of every experiment and what was learned |
+
 ## Features
 
 **Full rules of chess**
@@ -56,10 +70,14 @@ prioritized improvement backlog.
 - Mate-distance pruning; correct mate-in-N scores
 - Optional Syzygy endgame tablebases (`SyzygyPath`; needs python-chess,
   off by default) — see [Endgame tablebases](#endgame-tablebases-syzygy-optional)
+- Time management (v1.11): a fixed time per move is used in full; on a
+  clock, soft/hard limits; an iteration cut off by the deadline keeps the
+  best root move it completed — see [Setting the thinking time](#setting-the-thinking-time)
 
 **Evaluation**
 
-- NNUE (default since v1.8): the shipped net `nnue/zimua.nnue` (v1.10) has
+- NNUE (default since v1.8): the shipped net `nnue/zimua.nnue` (v1.10's,
+  also used by v1.11) has
   H=64 and 8 output buckets, trained on two generations of
   Stockfish-labelled positions from Zimua's own self-play games (gen1
   from hand-crafted-eval play, gen2 from the v1.9 net). A small quantized network (768 inputs per perspective → shared
@@ -323,11 +341,23 @@ play it against a frozen baseline:
 ```
 
 The runner plays color-swapped game pairs from a built-in opening book,
+restarts both engines every 10 games and gives each fresh process the
+same short warm-up (`--restart-every N`, `--warmup-nodes N`; `0`
+disables), 
 referees every move with python-chess (an illegal move or crash forfeits),
 adjudicates lopsided and dead-drawn games early, and reports wins/losses/
 draws with an Elo estimate, 95% confidence interval and likelihood of
 superiority. Trust the verdict line: anything whose confidence interval
 straddles zero needs more games, not enthusiasm.
+
+Why the restarts: under PyPy each engine process settles at its own
+speed for its whole life, depending on the positions it happened to see
+first — two processes of the *same* engine were measured ~15% apart for a
+whole match, which swung identical-engine matches from −106 to +44 Elo.
+Restarting and warming up identically removes that (see
+`matches/README.md`). A cheap check that a measurement is fair: play an
+engine against an identical copy of itself (`--e1 a/main.py --e2
+b/main.py` with two copies); the result should be 0 within its interval.
 
 Every match's PGN and outcome is archived in [matches/](matches/) —
 `matches/README.md` is the ledger of every experiment, including the
@@ -337,7 +367,9 @@ The development workflow for every strength-affecting change:
 
 1. Make the change in `main.py`.
 2. `python tests.py --quick` — correctness first.
-3. `.venv/bin/python match.py --games 200` against the frozen baseline.
+3. `.venv/bin/python match.py --games 200` against the frozen baseline —
+   currently v1.11: releases up to v1.10 use only about half their
+   thinking time, so a match against them mostly measures that.
 4. Keep the change only on a GAIN verdict; then `python snapshot.py <ver>`
    to make it the new baseline.
 
@@ -408,6 +440,10 @@ Then open **http://127.0.0.1:8080** — a broadcast-style viewer
   combined all.pgn).
 - Games run strictly one at a time — this machine's asymmetric cores make
   concurrent games unfair (see matches/README.md).
+- Each engine is restarted after every `--restart-every N` of its games
+  (default 10; `0` = never) and every fresh process gets the same
+  `--warmup-nodes` warm-up (default 20000 nodes on 5 positions), so no
+  engine keeps a lucky or unlucky process for the whole tournament.
 
 Rough duration math: 6 engines × 10 iterations = 300 games; at 10+0.1
 that's ~3–5 hours. 50 iterations at 60+0.6 is multi-day.
