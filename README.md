@@ -494,7 +494,7 @@ only the Python standard library — run it with any `python3` (3.8+).
 2. While logged in as the bot account, create a personal API token at
    <https://lichess.org/account/oauth/token> with the scope
    **`bot:play`** (add **`challenge:write`** if you want to send
-   challenges with `--challenge`).
+   challenges with `--challenge` or use `--matchmaking`).
 3. Put the token in a `.env` file in the repository (or the directory you
    run from):
 
@@ -523,6 +523,7 @@ python3 lichess_bot.py                                  # defaults
 python3 lichess_bot.py --option SyzygyPath=~/syzygy     # with tablebases
 python3 lichess_bot.py --min-base 60 --max-base 900 --no-bots --log-file bot.log
 python3 lichess_bot.py --challenge SomeUser --tc 3+2    # also send one challenge
+python3 lichess_bot.py --matchmaking                    # also challenge online bots
 ```
 
 `--option NAME=VALUE` (repeatable) sets UCI options, checked against the
@@ -587,6 +588,109 @@ exit immediately. The engine runs in its own process group, so the
 terminal's Ctrl+C reaches only `lichess_bot.py` and the engine keeps
 playing until the game is over.
 
+### Matchmaking (challenging other bots)
+
+Bots **cannot join the Lichess lobby / seek pool** — they only play
+through challenges. With `--matchmaking` (off by default) the bot finds
+games itself: whenever it has been idle for `--mm-idle` seconds (after
+startup or after its last game), it fetches the online bots
+(`GET /api/bot/online`), picks one near its own rating and challenges it.
+Incoming challenges are still handled as usual.
+
+```sh
+python3 lichess_bot.py --matchmaking --mm-tc 3+2,5+3 --log-file bot.log
+python3 lichess_bot.py --matchmaking --mm-rated --mm-rating-range 200 \
+    --mm-block SomeBot,OtherBot
+```
+
+How it works:
+
+- **One challenge at a time.** It never challenges while a game is in
+  progress, while an accepted incoming challenge waits for its game, while
+  an incoming challenge is being answered, or while stopping. If an
+  incoming challenge is accepted while our own one is pending and that
+  fills `--max-games`, our challenge is cancelled.
+- **Opponent choice**: a random time control from `--mm-tc`; its speed
+  (estimated duration `limit + 40 × increment`: < 30 s ultraBullet,
+  < 180 s bullet, < 480 s blitz, < 1500 s rapid, else classical) selects
+  the ratings compared. Candidates are online BOT accounts rated within
+  ±`--mm-rating-range` of our own rating for that speed (from
+  `/api/account`; if we have no rating there or only a provisional one,
+  1500 is assumed and logged). Bots without a rating for that speed count
+  as provisional 1500. Provisional bots are allowed, but the random choice
+  is weighted 3:1 toward bots with an established rating. Never
+  challenged: ourselves, `--mm-block` names, accounts marked closed or
+  for a ToS violation, bots in their cooldown and (by default) the
+  opponent of the previous game. If no time control finds a candidate it
+  logs one line and tries again after `--mm-idle` (at least 15 s).
+- **Answers**: accepted → the game is played as any other. Declined (the
+  reason is logged), not accepted within `--mm-timeout` (then cancelled),
+  or refused by Lichess → that bot is left alone for
+  `--mm-decline-cooldown` seconds, and the next attempt (another bot)
+  follows after a back-off of 15 s that doubles with every further
+  decline / timeout in a row (30 s, 60 s, ... up to 10 minutes) and
+  resets when a challenge is accepted. At most `--mm-max-per-hour`
+  challenges (default 20) are sent per hour, whatever happens.
+- **Validation at startup**: each `--mm-tc` entry must be a clock Lichess
+  accepts (base 0, 15, 30, 45, 60 or 90 s or whole minutes up to 180;
+  increment 0-60 s, so `1.2+0` is refused) and must be accepted by
+  our own challenge policy (`--min-base`/`--max-base`/`--min-inc`/
+  `--max-inc`, `--rated-only`/`--casual-only` vs `--mm-rated`);
+  ultraBullet entries are dropped (bots may not play it). If none is
+  left, or with `--no-bots`, the bot refuses to start. If Lichess still
+  rejects a time control (HTTP 400 about the clock) it is dropped at run
+  time (matchmaking stops when none is left) instead of being blamed on
+  the opponent. `--mm-idle` below 10 s and `--mm-timeout` below 15 s are
+  raised to those minimums (with a log line).
+- **Rate limits / errors**: an HTTP 429 (on a challenge, its cancel or
+  the online-bot list) pauses matchmaking for at least 60 s, doubling on
+  repeated 429s up to 15 minutes (on its own thread: games and the event
+  stream are never blocked). Fetching the online bots must finish
+  within 15 s. HTTP 401/403 — typically a token without `challenge:write` —
+  is explained once and disables matchmaking; incoming challenges are
+  still accepted.
+- **Uncertain challenges**: if a cancel fails (the opponent may just
+  have accepted, or a 429 / network error), the challenge still counts
+  as pending: no new challenge is sent, the cancel is retried, and if
+  Lichess no longer knows it the bot waits up to 30 s for a `gameStart`
+  and plays that game. If the answer to a challenge POST is lost, that
+  bot is put in cooldown and the bot looks for our own challenge echoed
+  on the event stream, so that it can be timed out and cancelled as
+  usual. No other challenge goes out meanwhile.
+- **Stopping**: Ctrl+C cancels a pending matchmaking challenge (a hard
+  stop as well); a graceful stop also waits for (and plays) a game that
+  was accepted just before the cancel.
+
+| flag | default | meaning |
+|---|---|---|
+| `--matchmaking` | off | enable matchmaking |
+| `--mm-tc LIST` | `3+2,5+3` | time controls (minutes+seconds), one picked at random per challenge |
+| `--mm-rated` | casual | send rated challenges |
+| `--mm-rating-range N` | 300 | opponent rating within our rating ± N |
+| `--mm-idle SEC` | 60 | idle time before challenging (after start / last game; min 10) |
+| `--mm-timeout SEC` | 60 | cancel a challenge not accepted in time (min 15) |
+| `--mm-decline-cooldown SEC` | 3600 | leave a bot alone after it declined / ignored us |
+| `--mm-avoid-repeat` / `--mm-allow-repeat` | avoid | (don't) challenge the previous opponent again |
+| `--mm-block LIST` | — | usernames never to challenge (case-insensitive) |
+| `--mm-max-online N` | 200 | how many online bots to fetch |
+| `--mm-max-per-hour N` | 20 | hard cap on matchmaking challenges per hour |
+
+Log lines: `matchmaking: challenged <name> (<rating>) <tc> casual|rated`
+(a `?` after the rating = provisional), `... accepted our challenge`,
+`... declined our challenge <id> (<reason>)`, `... not accepted within
+60s: cancelled`.
+
+**Etiquette**: other bots may decline for any reason (busy, time
+control, rated/casual, not accepting bots) — that is normal, and the
+cooldown makes sure a bot that declined or ignored us is not asked again
+for an hour. Keep the defaults (one challenge at a time, a minute of idle
+time, an hour of cooldown) or make them longer: Lichess rate-limits
+challenge creation and may restrict accounts that spam challenges. Worst
+case with the defaults (every bot declines at once): challenges 15 s,
+30 s, 60 s, ... apart, then one every 10 minutes, and never more than
+20 per hour (`--mm-max-per-hour`). Incoming challenges that the bot
+declines do not restart the `--mm-idle` wait.
+
 ### Recommended time controls
 
 Zimua is a Python engine (~2-3 plies shallower than C engines at the same
@@ -640,7 +744,7 @@ weakens the bot's play and skews the measurements.
   Lichess terms of service before running it. What this client relies on:
   only BOT-titled accounts may use the Bot API (the upgrade does that);
   bots cannot use the lobby or create seeks, so they play only through
-  challenges (incoming, or sent with `--challenge`); bots can play both
+  challenges (incoming, or sent with `--challenge` / `--matchmaking`); bots can play both
   humans and other bots. Lichess sets further limits of its own (for
   example on which time controls or pairings bots may play rated) and
   they may change — when Lichess refuses an action the bot logs the
@@ -655,7 +759,20 @@ weakens the bot's play and skews the measurements.
   `gameStart` for running games after a reconnect; `--challenge` sends
   `clock.limit` in seconds (Lichess accepts only certain values: 0, 15,
   30, 45, 60, 90 s or whole minutes).
-- Tests: `python3 tests_lichess.py` (no network, < 30 s; uses an instant
+- Matchmaking assumptions: `GET /api/bot/online?nb=N` streams NDJSON
+  user objects (`id`, `username`, `title`, `perfs.<speed>.rating` /
+  `.prov`, optional `tosViolation` / `disabled`); our own ratings are
+  `perfs` in `GET /api/account`; `POST /api/challenge/{username}`
+  answers with the challenge JSON (`{"id": ...}`, or wrapped as
+  `{"challenge": {...}}` on older versions — both handled) and needs the
+  `challenge:write` scope (401/403 otherwise); `POST
+  /api/challenge/{id}/cancel` withdraws it; the answer comes on the event
+  stream as `gameStart` (accepted; game id = challenge id),
+  `challengeDeclined` (`declineReason` / `declineReasonKey`) or
+  `challengeCanceled`; Lichess echoes our own challenge on the event
+  stream as a `challenge` event (ignored); speeds use Lichess's estimated
+  duration `limit + 40 × increment`; bots cannot play ultraBullet.
+- Tests: `python3 tests_lichess.py` (no network, about a minute; uses an instant
   fake UCI engine, and python-chess as move referee when installed).
 
 ## Tests
@@ -663,7 +780,7 @@ weakens the bot's play and skews the measurements.
 ```sh
 python tests.py           # full suite (~2-3 min)
 python tests.py --quick   # skips the deepest perft counts (~20 s)
-python3 tests_lichess.py  # lichess_bot.py against a local fake server (~20 s)
+python3 tests_lichess.py  # lichess_bot.py against a local fake server (~50 s)
 ```
 
 The suite verifies:
