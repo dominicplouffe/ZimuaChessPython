@@ -637,11 +637,13 @@ How it works:
 - **Answers**: accepted → the game is played as any other. Declined (the
   reason is logged), not accepted within `--mm-timeout` (then cancelled),
   or refused by Lichess → that bot is left alone for
-  `--mm-decline-cooldown` seconds, and the next attempt (another bot)
-  follows after a back-off of 15 s that doubles with every further
-  decline / timeout in a row (30 s, 60 s, ... up to 10 minutes) and
-  resets when a challenge is accepted. At most `--mm-max-per-hour`
-  challenges (default 20) are sent per hour, whatever happens.
+  `--mm-decline-cooldown` seconds. After a decline or a refusal the next
+  attempt (another bot) follows 15 s later — a "no" from one bot says
+  nothing about the next. After a timeout or an error the wait is 15 s
+  and doubles with every further one in a row (30 s, 60 s, ... up to 10
+  minutes), resetting when a challenge is accepted. At most
+  `--mm-max-per-hour` challenges (default 20) are sent per hour, whatever
+  happens.
 - **Validation at startup**: each `--mm-tc` entry must be a clock Lichess
   accepts (base 0, 15, 30, 45, 60 or 90 s or whole minutes up to 180;
   increment 0-60 s, so `1.2+0` is refused) and must be accepted by
@@ -697,9 +699,10 @@ cooldown makes sure a bot that declined or ignored us is not asked again
 for an hour. Keep the defaults (one challenge at a time, a minute of idle
 time, an hour of cooldown) or make them longer: Lichess rate-limits
 challenge creation and may restrict accounts that spam challenges. Worst
-case with the defaults (every bot declines at once): challenges 15 s,
-30 s, 60 s, ... apart, then one every 10 minutes, and never more than
-20 per hour (`--mm-max-per-hour`). Incoming challenges that the bot
+case with the defaults (every bot declines at once): one challenge every
+15 s until the hourly cap, never more than 20 per hour
+(`--mm-max-per-hour`); with bots that do not answer at all, the gaps grow
+from 15 s up to 10 minutes. Incoming challenges that the bot
 declines do not restart the `--mm-idle` wait.
 
 ### Opening book (--book)

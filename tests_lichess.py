@@ -1350,9 +1350,32 @@ def test_mm_backoff_and_hourly_cap():
             time.sleep(0.3)
             t = [p["time"] for p in srv.challenge_posts()]
             check(len(t) == 3, "capped at 3: %d" % len(t), run)
-            check(t[1] - t[0] >= 0.3 and t[2] - t[1] >= 0.6,
-                  "back-off doubles: %s" % [round(b - a, 2)
-                                            for a, b in zip(t, t[1:])], run)
+            gaps = [round(b - a, 2) for a, b in zip(t, t[1:])]
+            # declines: a fixed gap (no doubling) — a "no" from one bot
+            # says nothing about the next
+            check(all(0.3 <= g < 0.55 for g in gaps),
+                  "fixed gap after declines: %s" % gaps, run)
+            check(run.stop(hard=False) == 0, "exit", run)
+    finally:
+        srv.close()
+
+
+def test_mm_backoff_doubles_on_timeouts():
+    """Unanswered challenges (timeouts) still back off 1x, 2x, 4x."""
+    srv = _mm_srv()
+    try:
+        srv.online_bots = [srv.bot_user("Q%d" % i, 1600) for i in range(6)]
+        srv.mm_outcomes = {"q%d" % i: "ignore" for i in range(6)}
+        with mm_consts(MM_RETRY_GAP=0.3, MM_MAX_GAP=5.0, MM_MIN_TIMEOUT=0.0):
+            run = Run(srv, MM + ["--mm-timeout", "0.1"])
+            run.wait(lambda: len(srv.challenge_posts()) >= 3,
+                     what="three challenges", timeout=20)
+            t = [p["time"] for p in srv.challenge_posts()][:3]
+            gaps = [round(b - a, 2) for a, b in zip(t, t[1:])]
+            # gap = timeout (0.1) + back-off (0.3, then 0.6)
+            check(gaps[0] >= 0.35 and gaps[1] >= 0.65 and
+                  gaps[1] - gaps[0] >= 0.2,
+                  "back-off doubles on timeouts: %s" % gaps, run)
             check(run.stop(hard=False) == 0, "exit", run)
     finally:
         srv.close()

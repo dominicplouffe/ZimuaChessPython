@@ -1634,7 +1634,8 @@ class Game(threading.Thread):
 DEFAULT_RATING = 1500     # assumed for a speed without an established rating
 MM_POLL = 0.2             # s, matchmaking thread tick
 # Etiquette / flood protection (tests shrink these; users cannot go below):
-MM_RETRY_GAP = 15.0       # s after a decline / timeout / refusal; doubles
+MM_RETRY_GAP = 15.0       # s after a decline/refusal (fixed) or a timeout /
+                          # error (doubles per consecutive one)
 MM_MAX_GAP = 600.0        # per consecutive failure up to this
 MM_MIN_IDLE = 10.0        # floor for --mm-idle (s)
 MM_MIN_TIMEOUT = 15.0     # floor for --mm-timeout (s)
@@ -1846,6 +1847,14 @@ class Matchmaker:
         b.busy()   # drops accepted challenges whose gameStart never came
         with b.lock:
             return len(b.games), b.challenges_open + len(b.pending)
+
+    def _declined(self, now=None):
+        """A bot said no (declined, or Lichess refused this opponent): that
+        says nothing about the next bot, so wait a fixed MM_RETRY_GAP and
+        do not grow the back-off.  The bot itself is in cooldown and the
+        hourly cap still applies."""
+        self.next_attempt = max(self.next_attempt,
+                                (now or time.time()) + MM_RETRY_GAP)
 
     def _failed(self, now=None, at_least=0.0):
         """A challenge went nowhere: back off 15 s, 30 s, 60 s, ... up to
@@ -2079,7 +2088,10 @@ class Matchmaker:
                      p["name"], cid)
             return False
         if u is None:
-            self._failed()
+            if t == "challengeDeclined":
+                self._declined()
+            else:
+                self._failed()
         if t == "challengeDeclined":
             reason = obj.get("declineReason") or obj.get("declineReasonKey")
             self.log("matchmaking: %s declined our challenge %s%s", p["name"],
@@ -2225,7 +2237,7 @@ class Matchmaker:
                         time.time() + args.mm_decline_cooldown
                 self.log("matchmaking: challenge to %s refused: %s",
                          c["name"], e)
-                self._failed()
+                self._declined()
             return
         except NET_ERRORS as e:
             # the challenge may exist on Lichess all the same: leave that bot
