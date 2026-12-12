@@ -7,6 +7,7 @@ Standard library only (Python 3.8+).  The engine runs as a UCI subprocess
     python3 lichess_bot.py                       # accept challenges, play
     python3 lichess_bot.py --option SyzygyPath=~/syzygy
     python3 lichess_bot.py --challenge someuser --tc 3+2
+    python3 lichess_bot.py --matchmaking         # also challenge online bots
     python3 lichess_bot.py --upgrade             # turn a fresh account
                                                  # into a BOT (irreversible)
 
@@ -22,6 +23,7 @@ import http.client
 import json
 import os
 import queue
+import random
 import shlex
 import signal
 import socket
@@ -119,8 +121,8 @@ def load_token(token_file=None, environ=None, search_dirs=None):
         "line '%s=lip_...' in a .env file in the current directory or in "
         "%s (or use --token-file). Create the token at "
         "https://lichess.org/account/oauth/token with the 'bot:play' scope "
-        "(plus 'challenge:write' for --challenge)." % (TOKEN_VAR, TOKEN_VAR,
-                                                       REPO_DIR))
+        "(plus 'challenge:write' for --challenge / --matchmaking)."
+        % (TOKEN_VAR, TOKEN_VAR, REPO_DIR))
 
 
 def mask(token):
@@ -259,8 +261,8 @@ class Lichess:
                     pass
                 raise ApiError(e.code, str(msg)[:200])
 
-    def get_json(self, path):
-        with self._open("GET", path) as r:
+    def get_json(self, path, max_429=5):
+        with self._open("GET", path, max_429=max_429) as r:
             j = json.loads(r.read().decode("utf-8") or "{}")
         if not isinstance(j, dict):
             raise ValueError("unexpected JSON from %s" % path)
@@ -275,12 +277,18 @@ class Lichess:
             return {}
         return j if isinstance(j, dict) else {}
 
-    def stream(self, path):
+    def stream(self, path, max_429=5, timeout=None, deadline=None):
         """Yields the JSON objects of an NDJSON stream (keep-alive blank
-        lines skipped).  Returns when the server closes the stream."""
-        r = self._open("GET", path, stream=True)
+        lines skipped).  Returns when the server closes the stream.
+        `timeout`: socket timeout (default stream_timeout); `deadline`: a
+        time.time() after which socket.timeout is raised, keep-alives or
+        not."""
+        r = self._open("GET", path, stream=True, max_429=max_429,
+                       timeout=timeout)
         try:
             while not self.kill.is_set():
+                if deadline is not None and time.time() > deadline:
+                    raise socket.timeout("%s took too long" % path)
                 line = r.readline()
                 if not line:
                     return
@@ -297,8 +305,20 @@ class Lichess:
             r.close()
 
     # endpoints
-    def account(self):
-        return self.get_json("/api/account")
+    def account(self, max_429=5):
+        return self.get_json("/api/account", max_429)
+
+    def online_bots(self, nb, max_429=5, timeout=15.0):
+        """GET /api/bot/online: NDJSON, one user object per online bot.
+        The whole fetch must finish within `timeout` seconds."""
+        out = []
+        for u in self.stream("/api/bot/online?nb=%d" % nb, max_429,
+                             timeout=timeout,
+                             deadline=time.time() + timeout):
+            out.append(u)
+            if len(out) >= nb:
+                break
+        return out
 
     def upgrade_to_bot(self):
         return self.post("/api/bot/account/upgrade")
@@ -310,11 +330,15 @@ class Lichess:
         return self.post("/api/challenge/%s/decline" % cid,
                          {"reason": reason})
 
-    def challenge(self, username, limit, increment, rated):
+    def challenge(self, username, limit, increment, rated, **kw):
         return self.post("/api/challenge/%s" % urllib.parse.quote(username), {
             "clock.limit": str(limit), "clock.increment": str(increment),
             "rated": "true" if rated else "false", "color": "random",
-            "variant": "standard"})
+            "variant": "standard"}, **kw)
+
+    def cancel_challenge(self, cid, quick=False):
+        return self.post("/api/challenge/%s/cancel" % urllib.parse.quote(cid),
+                         max_429=0, timeout=5 if quick else None)
 
     def move(self, gid, uci, offering_draw=False):
         # no 60 s sleeps on a 429 here: our clock is running (Game retries)
@@ -697,6 +721,7 @@ class Game(threading.Thread):
         self.color = None             # "white" / "black"
         self.initial_fen = START_FEN
         self.opponent = "?"
+        self.opponent_id = None       # lower-case user id (None for AI)
         self.finished = threading.Event()
         self.server_finished = threading.Event()  # gameFinish event seen
         self.moved_ply = None         # ply count at which we last moved
@@ -826,6 +851,7 @@ class Game(threading.Thread):
         self.color = "white" if (white.get("id") or "").lower() == me \
             else "black"
         opp = black if self.color == "white" else white
+        self.opponent_id = (opp.get("id") or "").lower() or None
         self.opponent = "%s%s (%s)" % (
             (opp.get("title") + " ") if opp.get("title") else "",
             opp.get("name") or opp.get("id") or opp.get("aiLevel") and
@@ -1059,6 +1085,648 @@ class Game(threading.Thread):
 
 
 # ---------------------------------------------------------------------------
+# Matchmaking: challenge other online bots when idle (bots cannot use the
+# Lichess lobby / seek pool; they only play through challenges)
+# ---------------------------------------------------------------------------
+
+DEFAULT_RATING = 1500     # assumed for a speed without an established rating
+MM_POLL = 0.2             # s, matchmaking thread tick
+# Etiquette / flood protection (tests shrink these; users cannot go below):
+MM_RETRY_GAP = 15.0       # s after a decline / timeout / refusal; doubles
+MM_MAX_GAP = 600.0        # per consecutive failure up to this
+MM_MIN_IDLE = 10.0        # floor for --mm-idle (s)
+MM_MIN_TIMEOUT = 15.0     # floor for --mm-timeout (s)
+MM_MIN_429_PAUSE = 60.0   # s at least after an HTTP 429; doubles on repeats
+MM_MAX_429_PAUSE = 900.0
+MM_FETCH_TIMEOUT = 15.0   # s for the whole /api/bot/online fetch
+MM_UNSURE_WAIT = 30.0     # s to wait for a gameStart for a challenge that
+#                           may have been accepted (cancel failed / creation
+#                           answer lost)
+MM_CANCEL_RETRY = 10.0    # s between retries of a failed cancel
+MM_UNSURE_MAX = 600.0     # give up on a challenge we cannot cancel
+# Lichess challenge API: clock.limit 0, 15, 30, 45, 60, 90 or a multiple of
+# 60 up to 10800 s; clock.increment 0..60 s
+LICHESS_LIMITS = (0, 15, 30, 45, 60, 90)
+LICHESS_MAX_LIMIT = 10800
+LICHESS_MAX_INC = 60
+
+
+def lichess_clock_ok(limit, inc):
+    return (limit in LICHESS_LIMITS or
+            (limit % 60 == 0 and 0 < limit <= LICHESS_MAX_LIMIT)) and \
+        0 <= inc <= LICHESS_MAX_INC
+
+
+def speed_of(limit, inc):
+    """Lichess speed category from the estimated game duration (s)."""
+    est = limit + 40 * inc
+    if est < 30:
+        return "ultraBullet"
+    if est < 180:
+        return "bullet"
+    if est < 480:
+        return "blitz"
+    if est < 1500:
+        return "rapid"
+    return "classical"
+
+
+def fmt_tc(base, inc):
+    return "%g+%d" % (base / 60.0, inc)
+
+
+def parse_tc_list(text):
+    """'3+2,5+3' -> [(180, 2), (300, 3)] (duplicates dropped)."""
+    out = []
+    for part in (text or "").split(","):
+        part = part.strip()
+        if not part:
+            continue
+        try:
+            tc = parse_tc(part)
+        except ValueError as e:
+            raise ValueError("bad time control %r in --mm-tc: %s" % (part, e))
+        if tc not in out:
+            out.append(tc)
+    if not out:
+        raise ValueError("--mm-tc holds no time control")
+    return out
+
+
+def matchmaking_tcs(args, policy):
+    """Splits --mm-tc into (usable, rejected): a time control is usable
+    only if our own challenge policy would accept the same challenge from a
+    bot.  rejected = [((base, inc), reason)]."""
+    ok, bad = [], []
+    for base, inc in parse_tc_list(args.mm_tc):
+        if not lichess_clock_ok(base, inc):
+            bad.append(((base, inc), "Lichess only accepts a base of 0, "
+                        "15, 30, 45, 60 or 90 s or whole minutes up to 180, "
+                        "and an increment of 0-%d s" % LICHESS_MAX_INC))
+            continue
+        if speed_of(base, inc) == "ultraBullet":
+            bad.append(((base, inc), "ultraBullet: bots may not play it"))
+            continue
+        reason = policy.decline_reason({
+            "variant": {"key": "standard"}, "rated": bool(args.mm_rated),
+            "timeControl": {"type": "clock", "limit": base,
+                            "increment": inc},
+            "challenger": {"title": "BOT"}})
+        if reason:
+            bad.append(((base, inc), reason))
+        else:
+            ok.append((base, inc))
+    return ok, bad
+
+
+def our_rating(account, speed):
+    """(rating, established): established is False (and the rating
+    DEFAULT_RATING) when we have no rating or only a provisional one."""
+    perf = ((account or {}).get("perfs") or {}).get(speed) or {}
+    rating = perf.get("rating")
+    if not isinstance(rating, (int, float)) or perf.get("prov") or \
+            perf.get("games") == 0:
+        return DEFAULT_RATING, False
+    return int(rating), True
+
+
+def mm_candidates(online, speed, lo, hi, exclude):
+    """Online bots we may challenge for `speed`: rating in [lo, hi], not
+    in `exclude` (lower-case ids/usernames), not closed or marked for a
+    ToS violation.  A bot without a rating for that speed counts as a
+    provisional DEFAULT_RATING.  Returns [{id, name, rating, prov}]."""
+    out = []
+    seen = set()
+    for u in online:
+        if not isinstance(u, dict):
+            continue
+        uid = str(u.get("id") or u.get("username") or "").lower()
+        name = str(u.get("username") or u.get("id") or "")
+        if not uid or uid in seen or uid in exclude or \
+                name.lower() in exclude:
+            continue
+        seen.add(uid)
+        if u.get("tosViolation") or u.get("disabled") or u.get("closed"):
+            continue
+        if u.get("title") not in (None, "BOT"):
+            continue
+        perf = (u.get("perfs") or {}).get(speed) or {}
+        rating = perf.get("rating")
+        prov = bool(perf.get("prov")) or not isinstance(rating, (int, float))
+        if not isinstance(rating, (int, float)):
+            rating = DEFAULT_RATING
+        if lo <= rating <= hi:
+            out.append({"id": uid, "name": name, "rating": int(rating),
+                        "prov": prov})
+    return out
+
+
+def pick_candidate(cands, rng):
+    """Random choice, weighted 3:1 toward bots with an established
+    (non-provisional) rating."""
+    return rng.choices(cands, weights=[1 if c["prov"] else 3
+                                       for c in cands])[0]
+
+
+class Matchmaker:
+    """Runs in its own thread (never blocks the event loop).  While the bot
+    has been idle for --mm-idle seconds it sends ONE challenge at a time to
+    a random online bot near our rating, waits up to --mm-timeout for the
+    answer and cancels it otherwise.  Events about our challenge come from
+    the main loop via on_event(); all shared state is under self.lock and
+    no HTTP request is made while holding it.
+
+    A challenge whose cancel failed, or whose creation answer was lost,
+    may still be open or may just have been accepted: it is kept in
+    `unsure` / `orphan`, counts as busy (no new challenge, a graceful stop
+    waits for it) and the cancel is retried until Lichess has forgotten
+    it or its gameStart / decline arrives."""
+
+    def __init__(self, bot, tcs, rng=None):
+        self.bot = bot
+        self.api = bot.api
+        self.log = bot.log
+        self.args = bot.args
+        self.tcs = list(tcs)
+        self.rng = rng or random.Random()
+        self.lock = threading.Lock()
+        self.pending = None       # {id, user, name, rating, tc, sent}
+        self.attempting = False   # deciding / posting a challenge
+        self.cancelling = 0       # cancel POSTs in flight
+        self.unsure = {}          # id -> challenge we could not cancel
+        self.orphan = None        # challenge POST without answer: {user,..}
+        self.echo = {}            # dest user -> (id, time): own challenges
+        self.disabled = False
+        self.cooldown = {}        # user id -> time until we leave it alone
+        self.last_opponent = None
+        self.idle_since = time.time()
+        self.next_attempt = 0.0
+        self.fails = 0            # consecutive declines / timeouts / errors
+        self.hits429 = 0          # consecutive HTTP 429s
+        self.posted = []          # times of our challenge POSTs (last hour)
+        self.capped_logged = False
+        self.seen = {}            # challenge id -> event seen before pending
+        self.block = {b.strip().lower() for b in
+                      (self.args.mm_block or "").split(",") if b.strip()}
+        self.sent = 0
+
+    def describe(self):
+        a = self.args
+        return ("matchmaking on: %s; %s; rating window +/-%d; idle %gs; "
+                "answer timeout %gs; decline cooldown %gs; at most %d "
+                "challenge(s)/hour; %s%s" % (
+                    ", ".join("%s (%s)" % (fmt_tc(*tc), speed_of(*tc))
+                              for tc in self.tcs),
+                    "rated" if a.mm_rated else "casual", a.mm_rating_range,
+                    a.mm_idle, a.mm_timeout, a.mm_decline_cooldown,
+                    a.mm_max_per_hour,
+                    "no repeat opponent" if a.mm_avoid_repeat
+                    else "repeat opponents allowed",
+                    "; blocked: " + ", ".join(sorted(self.block))
+                    if self.block else ""))
+
+    # -- state seen by the main loop --
+    def busy(self):
+        """True while there is something to wait for before exiting: a
+        pending challenge, one being posted or cancelled, or one that may
+        still be open / accepted.  Fetching the online bots is not busy:
+        nothing to clean up yet."""
+        with self.lock:
+            return self.pending is not None or self.attempting or \
+                self.cancelling > 0 or bool(self.unsure) or \
+                self.orphan is not None
+
+    def _bot_state(self):
+        """(games, answering): games still in the bot (also finished ones
+        until game_done), and incoming challenges being answered or
+        accepted ones waiting for their gameStart."""
+        b = self.bot
+        b.busy()   # drops accepted challenges whose gameStart never came
+        with b.lock:
+            return len(b.games), b.challenges_open + len(b.pending)
+
+    def _failed(self, now=None, at_least=0.0):
+        """A challenge went nowhere: back off 15 s, 30 s, 60 s, ... up to
+        MM_MAX_GAP until a challenge is accepted."""
+        self.fails += 1
+        gap = min(MM_RETRY_GAP * 2 ** (self.fails - 1), MM_MAX_GAP)
+        self.next_attempt = max(self.next_attempt,
+                                (now or time.time()) + max(gap, at_least))
+
+    def _pause_429(self):
+        self.hits429 += 1
+        pause = min(max(self.args.rate_limit_wait, MM_MIN_429_PAUSE) *
+                    2 ** (self.hits429 - 1), MM_MAX_429_PAUSE)
+        self.next_attempt = max(self.next_attempt, time.time() + pause)
+        return pause
+
+    def _wait(self):
+        """Pause after 'no suitable opponent' or a failed fetch."""
+        return max(self.args.mm_idle, MM_RETRY_GAP)
+
+    # -- thread --
+    def run(self):
+        while not self.bot.kill.is_set():
+            try:
+                self.tick()
+            except Exception as e:   # never let matchmaking die silently
+                self.log("matchmaking: internal error: %r", e)
+                self.next_attempt = time.time() + self._wait()
+            if self.bot.kill.wait(MM_POLL):
+                break
+
+    def tick(self):
+        bot = self.bot
+        now = time.time()
+        self._service_unsure(now)
+        with self.lock:
+            p = self.pending
+            o = self.orphan
+            if o and now - o["since"] >= MM_UNSURE_WAIT:
+                self.orphan = None
+            else:
+                o = None
+        if o:
+            self.log("matchmaking: no trace of the challenge to %s whose "
+                     "answer was lost; assuming it was not created",
+                     o["name"])
+        if p:
+            if bot.done_playing():
+                self.cancel("stopping")
+            elif bot.busy() >= self.args.max_games:
+                self.cancel("an incoming challenge took the game slot")
+            elif now - p["sent"] >= self.args.mm_timeout:
+                self.cancel("not accepted within %gs" % self.args.mm_timeout,
+                            cooldown=True)
+                self._failed()
+            return
+        if self.disabled or bot.done_playing():
+            return
+        games, answering = self._bot_state()
+        if games:
+            # --mm-idle counts from the end of the last game (or startup);
+            # incoming challenges we answer do not restart it
+            self.idle_since = now
+            return
+        if answering:
+            return
+        with self.lock:
+            if self.unsure or self.orphan:
+                return
+        if now - self.idle_since < self.args.mm_idle or \
+                now < self.next_attempt:
+            return
+        self.posted = [t for t in self.posted if now - t < 3600]
+        if len(self.posted) >= self.args.mm_max_per_hour:
+            self.next_attempt = self.posted[0] + 3600
+            if not self.capped_logged:
+                self.capped_logged = True
+                self.log("matchmaking: %d challenge(s) sent in the last "
+                         "hour (--mm-max-per-hour): next one in %.0fs",
+                         len(self.posted), self.next_attempt - now)
+            return
+        self.capped_logged = False
+        self._attempt()
+
+    # -- cancelling --
+    def _cancel_post(self, cid, quick=False):
+        """-> (state, error).  state: 'cancelled'; 'gone' (Lichess does not
+        know it any more: maybe it was just accepted or declined); 'retry'
+        (429 or network error: it may still be open)."""
+        try:
+            self.api.cancel_challenge(cid, quick=quick)
+            return "cancelled", None
+        except ApiError as e:
+            if e.status == 429:
+                self._pause_429()
+                return "retry", e
+            if e.status in (400, 404):
+                return "gone", e
+            return "retry", e
+        except NET_ERRORS as e:
+            return "retry", e
+
+    def _unsure_entry(self, p, state, now):
+        retry = now + MM_CANCEL_RETRY
+        if state == "retry":
+            retry = max(retry, self.next_attempt)   # after a 429 pause
+        return {"id": p["id"], "user": p["user"], "name": p["name"],
+                "since": now, "gone_at": now if state == "gone" else None,
+                "retry_at": retry}
+
+    def cancel(self, why, cooldown=False, quick=False):
+        with self.lock:
+            p, self.pending = self.pending, None
+            if not p:
+                return
+            if cooldown:
+                self.cooldown[p["user"]] = \
+                    time.time() + self.args.mm_decline_cooldown
+            self.cancelling += 1
+        state, err = "retry", None
+        try:
+            state, err = self._cancel_post(p["id"], quick=quick)
+        finally:
+            now = time.time()
+            with self.lock:
+                # answered while the cancel was on its way?
+                ev = self.seen.pop(p["id"], None)
+                if state != "cancelled" and ev is None:
+                    self.unsure[p["id"]] = self._unsure_entry(p, state, now)
+                self.cancelling -= 1
+        if state == "cancelled":
+            done = "cancelled"
+        elif ev is not None:
+            done = "cancel failed (%s); it was %s" % (
+                err, "accepted" if ev.get("type") == "gameStart"
+                else "answered already")
+        elif state == "gone":
+            done = ("cancel failed (%s); it may just have been accepted: "
+                    "waiting up to %gs for the game" % (err, MM_UNSURE_WAIT))
+        else:
+            done = "cancel failed (%s); retrying in %.0fs" % (
+                err, self.unsure.get(p["id"], {"retry_at": now})["retry_at"]
+                - now)
+        self.log("matchmaking: challenge %s to %s %s: %s", p["id"], p["name"],
+                 why, done)
+        self.next_attempt = max(self.next_attempt, now + MM_RETRY_GAP)
+
+    def _service_unsure(self, now):
+        with self.lock:
+            items = list(self.unsure.values())
+        for u in items:
+            if self.bot.kill.is_set():
+                return
+            forget = None
+            if u["gone_at"] is not None:
+                if now - u["gone_at"] >= MM_UNSURE_WAIT:
+                    forget = "no game started"
+            elif now - u["since"] >= MM_UNSURE_MAX:
+                forget = "could not cancel it for %.0fs; giving up" % (
+                    now - u["since"])
+            elif now >= u["retry_at"]:
+                state, err = self._cancel_post(u["id"])
+                now = time.time()
+                if state == "cancelled":
+                    forget = "cancelled on retry"
+                else:
+                    with self.lock:
+                        if u["id"] in self.unsure:
+                            self.unsure[u["id"]] = dict(
+                                self._unsure_entry(u, state, now),
+                                since=u["since"])
+                    if state == "retry":
+                        self.log("matchmaking: cancelling challenge %s to "
+                                 "%s failed again (%s)", u["id"], u["name"],
+                                 err)
+            if forget:
+                with self.lock:
+                    gone = self.unsure.pop(u["id"], None)
+                if gone:
+                    self.log("matchmaking: challenge %s to %s: %s", u["id"],
+                             u["name"], forget)
+
+    def on_game_done(self, game):
+        with self.lock:
+            if game.opponent_id:
+                self.last_opponent = game.opponent_id
+        self.idle_since = time.time()
+
+    def on_event(self, ev):
+        """Called from the main loop for every event.  Returns True if the
+        event was about our matchmaking challenge and needs no further
+        handling (gameStart always needs it: the bot starts the game)."""
+        t = ev.get("type")
+        if t == "challenge":
+            self._on_own_challenge(ev.get("challenge"))
+            return False
+        if t not in ("gameStart", "challengeDeclined", "challengeCanceled"):
+            return False
+        obj = ev.get("game" if t == "gameStart" else "challenge")
+        if not isinstance(obj, dict):
+            return False
+        cid = obj.get("gameId") or obj.get("id") if t == "gameStart" \
+            else obj.get("id")
+        if not cid:
+            return False
+        with self.lock:
+            p = self.pending
+            u = self.unsure.pop(cid, None)
+            if u is None and (p is None or p["id"] != cid):
+                if t == "gameStart" and self.orphan and \
+                        str(((obj.get("opponent") or {}).get("id")) or
+                            "").lower() == self.orphan["user"]:
+                    self.orphan = None   # the lost challenge was accepted
+                # maybe the answer to a challenge whose POST (or cancel) is
+                # still returning: kept for _attempt / cancel
+                self.seen[cid] = ev
+                while len(self.seen) > 200:
+                    self.seen.pop(next(iter(self.seen)))
+                return False
+            if u is None:
+                self.pending = None
+            else:
+                p = u
+            if t == "gameStart":
+                self.fails = 0
+            else:
+                self.cooldown[p["user"]] = \
+                    time.time() + self.args.mm_decline_cooldown
+        if t == "gameStart":
+            self.log("matchmaking: %s accepted our challenge (game %s)",
+                     p["name"], cid)
+            return False
+        if u is None:
+            self._failed()
+        if t == "challengeDeclined":
+            reason = obj.get("declineReason") or obj.get("declineReasonKey")
+            self.log("matchmaking: %s declined our challenge %s%s", p["name"],
+                     cid, (" (%s)" % reason) if reason else "")
+        else:
+            self.log("matchmaking: challenge %s to %s was canceled",
+                     cid, p["name"])
+        return True
+
+    def _on_own_challenge(self, ch):
+        """Lichess echoes the challenges we create: remember them, and adopt
+        one whose creation answer we lost so it can be cancelled."""
+        if not isinstance(ch, dict):
+            return
+        challenger = str((ch.get("challenger") or {}).get("id") or "").lower()
+        dest = str((ch.get("destUser") or {}).get("id") or "").lower()
+        cid = ch.get("id")
+        if not cid or not dest or challenger != self.bot.user_id:
+            return
+        now = time.time()
+        with self.lock:
+            self.echo[dest] = (cid, now)
+            for k in [k for k, (_, t) in self.echo.items() if now - t > 120]:
+                del self.echo[k]
+            adopted = self._adopt(dest)
+        if adopted:
+            self.log("matchmaking: found our challenge %s to %s on the event "
+                     "stream", adopted["id"], adopted["name"])
+
+    def _adopt(self, dest):
+        """Under self.lock: turn the orphan for `dest` into the pending
+        challenge if its echo was seen.  Returns the new pending or None."""
+        o = self.orphan
+        if not o or o["user"] != dest or self.pending is not None:
+            return None
+        cid, t = self.echo.get(dest, (None, 0))
+        if not cid or t < o["since"] - 5:
+            return None
+        self.orphan = None
+        self.bot.outgoing.add(cid)
+        self.pending = {"id": cid, "user": o["user"], "name": o["name"],
+                        "rating": o["rating"], "tc": o["tc"],
+                        "sent": o["since"]}
+        return self.pending
+
+    # -- challenging --
+    def _attempt(self):
+        args, bot = self.args, self.bot
+        wait = self._wait()
+        try:
+            account = self.api.account(max_429=0)
+            online = self.api.online_bots(args.mm_max_online, max_429=0,
+                                          timeout=MM_FETCH_TIMEOUT)
+        except ApiError as e:
+            if e.status == 429:
+                wait = max(wait, self._pause_429())
+            self.log("matchmaking: cannot fetch online bots: %s; next try "
+                     "in %gs", e, wait)
+            self.next_attempt = max(self.next_attempt, time.time() + wait)
+            return
+        except NET_ERRORS as e:
+            self.log("matchmaking: cannot fetch online bots: %s; next try "
+                     "in %gs", e, wait)
+            self.next_attempt = time.time() + wait
+            return
+        now = time.time()
+        with self.lock:
+            exclude = {u for u, until in self.cooldown.items() if until > now}
+            for u in [u for u, until in self.cooldown.items()
+                      if until <= now]:
+                del self.cooldown[u]
+            last = self.last_opponent
+        exclude |= self.block
+        exclude.add(bot.user_id)
+        if args.mm_avoid_repeat and last:
+            exclude.add(last)
+        tcs = list(self.tcs)
+        self.rng.shuffle(tcs)
+        windows = []
+        for tc in tcs:
+            speed = speed_of(*tc)
+            rating, established = our_rating(account, speed)
+            lo = rating - args.mm_rating_range
+            hi = rating + args.mm_rating_range
+            windows.append("%s %d-%d%s" % (speed, lo, hi, "" if established
+                                           else " (no %s rating of ours: "
+                                           "assuming %d)" % (speed, rating)))
+            cands = mm_candidates(online, speed, lo, hi, exclude)
+            if cands:
+                break
+        else:
+            self.log("matchmaking: no suitable opponent among %d online "
+                     "bot(s) (%s); next try in %gs", len(online),
+                     "; ".join(windows), wait)
+            self.next_attempt = time.time() + wait
+            return
+        c = pick_candidate(cands, self.rng)
+        with self.lock:   # busy from here: a stop waits for the POST
+            self.attempting = True
+        try:
+            if bot.done_playing() or bot.kill.is_set() or \
+                    any(self._bot_state()):
+                return
+            self._post(c, tc)
+        finally:
+            with self.lock:
+                self.attempting = False
+
+    def _post(self, c, tc):
+        args, bot = self.args, self.bot
+        base, inc = tc
+        sent = time.time()
+        self.posted.append(sent)
+        try:
+            r = self.api.challenge(c["name"], base, inc, args.mm_rated,
+                                   max_429=0)
+        except ApiError as e:
+            if e.status == 429:
+                pause = self._pause_429()
+                self.log("matchmaking: rate limited (HTTP 429) challenging "
+                         "%s: pausing matchmaking for %gs", c["name"], pause)
+            elif e.status in (401, 403):
+                self.disabled = True
+                self.log("matchmaking: Lichess refused to create a challenge "
+                         "(%s). Matchmaking needs an API token with the "
+                         "challenge:write scope (besides bot:play): create a "
+                         "new token at https://lichess.org/account/oauth/"
+                         "token. Matchmaking is DISABLED; incoming "
+                         "challenges are still accepted.", e)
+            elif e.status == 400 and "clock" in str(e).lower():
+                # our time control, not the opponent: drop it
+                self.tcs = [t for t in self.tcs if t != tc]
+                self.log("matchmaking: Lichess rejected the time control "
+                         "%s (%s): dropped%s", fmt_tc(base, inc), e,
+                         "" if self.tcs else "; no time control left: "
+                         "matchmaking is DISABLED")
+                if not self.tcs:
+                    self.disabled = True
+                self._failed()
+            else:
+                with self.lock:
+                    self.cooldown[c["id"]] = \
+                        time.time() + args.mm_decline_cooldown
+                self.log("matchmaking: challenge to %s refused: %s",
+                         c["name"], e)
+                self._failed()
+            return
+        except NET_ERRORS as e:
+            # the challenge may exist on Lichess all the same: leave that bot
+            # alone, and wait for its echo on the event stream to cancel it
+            with self.lock:
+                self.cooldown[c["id"]] = time.time() + args.mm_decline_cooldown
+                self.orphan = {"user": c["id"], "name": c["name"],
+                               "rating": c["rating"], "tc": tc,
+                               "since": sent}
+                adopted = self._adopt(c["id"])
+            self.log("matchmaking: challenge to %s failed: %s; it may exist "
+                     "all the same: %s", c["name"], e,
+                     "found it on the event stream (%s)" % adopted["id"]
+                     if adopted else "watching the event stream for it")
+            self._failed(at_least=args.mm_timeout)
+            return
+        self.hits429 = 0
+        ch = r.get("challenge") if isinstance(r.get("challenge"), dict) \
+            else r
+        cid = ch.get("id")
+        if not cid:
+            with self.lock:
+                self.cooldown[c["id"]] = time.time() + args.mm_decline_cooldown
+            self.log("matchmaking: challenge to %s: no challenge id in the "
+                     "answer", c["name"])
+            self._failed()
+            return
+        bot.outgoing.add(cid)   # Lichess echoes it on the event stream
+        self.log("matchmaking: challenged %s (%d%s) %s %s [challenge %s]",
+                 c["name"], c["rating"], "?" if c["prov"] else "",
+                 fmt_tc(base, inc), "rated" if args.mm_rated else "casual",
+                 cid)
+        with self.lock:
+            self.sent += 1
+            self.pending = {"id": cid, "user": c["id"], "name": c["name"],
+                            "rating": c["rating"], "tc": tc,
+                            "sent": time.time()}
+            early = self.seen.pop(cid, None)
+        if early is not None:   # answered before the POST returned
+            self.on_event(early)
+
+
+# ---------------------------------------------------------------------------
 # The bot: event stream, challenge handling, game threads
 # ---------------------------------------------------------------------------
 
@@ -1085,6 +1753,7 @@ class Bot:
         # rate-limited (HTTP 429) answer never delays gameStart handling
         self.challenges = queue.Queue()
         self.challenges_open = 0  # queued or being answered
+        self.mm = None            # Matchmaker with --matchmaking
 
     # -- setup --
     def check_account(self):
@@ -1202,6 +1871,10 @@ class Bot:
 
     def on_event(self, ev):
         t = ev.get("type")
+        # before start_game: a gameStart for our matchmaking challenge must
+        # clear its pending state before the game counts as busy
+        if self.mm and self.mm.on_event(ev):
+            return
         if t == "challenge":
             ch = ev.get("challenge")
             if isinstance(ch, dict):
@@ -1260,6 +1933,9 @@ class Bot:
                 if cid in self.pending:
                     self.pending[cid] = time.time()
             self.log("accepted challenge %s", desc)
+            if self.mm and self.busy() >= self.args.max_games:
+                # no room for our own outgoing challenge any more
+                self.mm.cancel("an incoming challenge was accepted")
         else:
             try:
                 self.api.decline(cid, reason)
@@ -1278,9 +1954,21 @@ class Bot:
         game.start()
 
     def game_done(self, game):
+        if self.mm:   # first: the game still counts as busy for it
+            self.mm.on_game_done(game)
         with self.lock:
             self.games.pop(game.id, None)
             self.games_finished += 1
+
+    def done_playing(self):
+        """Stopping, or --max-total-games reached (the main loop sets
+        `stopping` for that a moment later)."""
+        if self.stopping.is_set():
+            return True
+        with self.lock:
+            n = self.games_finished
+        return bool(self.args.max_total_games and
+                    n >= self.args.max_total_games)
 
     def active_games(self):
         with self.lock:
@@ -1313,6 +2001,8 @@ class Bot:
     def request_stop(self, hard=False):
         if hard:
             self.hard_stopped = True
+            if self.mm:
+                self.mm.cancel("hard stop", quick=True)
             for g in self.active_games():
                 if g.color and not g.finished.is_set():
                     self.log("[%s] resigning (hard stop)", g.id)
@@ -1323,8 +2013,55 @@ class Bot:
             self.kill.set()
         self.stopping.set()
 
+    def setup_matchmaking(self):
+        """Validates the --mm-* flags; returns False to refuse to start."""
+        a = self.args
+        if a.no_bots:
+            self.log("error: --matchmaking challenges bots, but --no-bots "
+                     "makes us decline games against bots")
+            return False
+        for name in ("mm_idle", "mm_timeout", "mm_decline_cooldown",
+                     "mm_rating_range"):
+            if getattr(a, name) < 0:
+                self.log("error: --%s must not be negative",
+                         name.replace("_", "-"))
+                return False
+        if a.mm_max_online < 1 or a.mm_max_per_hour < 1:
+            self.log("error: --mm-max-online and --mm-max-per-hour must be "
+                     "at least 1")
+            return False
+        for name, floor in (("mm_idle", MM_MIN_IDLE),
+                            ("mm_timeout", MM_MIN_TIMEOUT)):
+            if getattr(a, name) < floor:
+                self.log("matchmaking: --%s %g raised to %g s (the minimum: "
+                         "do not flood Lichess or other bots)",
+                         name.replace("_", "-"), getattr(a, name), floor)
+                setattr(a, name, floor)
+        try:
+            ok, bad = matchmaking_tcs(a, self.policy)
+        except ValueError as e:
+            self.log("error: %s", e)
+            return False
+        for tc, reason in bad:
+            self.log("matchmaking: ignoring %s %s from --mm-tc: %s",
+                     fmt_tc(*tc), "rated" if a.mm_rated else "casual",
+                     reason if reason.startswith(("Lichess", "ultraBullet"))
+                     else "our own challenge policy would decline it (%s)"
+                     % reason)
+        if not ok:
+            self.log("error: none of the --mm-tc time controls (%s) is "
+                     "valid on Lichess and accepted by our own challenge "
+                     "policy (--min-base/--max-base/--min-inc/--max-inc/"
+                     "--rated-only/--casual-only); refusing to start",
+                     a.mm_tc)
+            return False
+        self.mm = Matchmaker(self, ok)
+        return True
+
     def run(self):
         """Returns a process exit code."""
+        if self.args.matchmaking and not self.setup_matchmaking():
+            return 2
         try:
             if not self.check_account():
                 return 2
@@ -1355,6 +2092,10 @@ class Bot:
                          name="challenges").start()
         if self.args.challenge:
             self.send_challenge()
+        if self.mm:
+            self.log("%s", self.mm.describe())
+            threading.Thread(target=self.mm.run, daemon=True,
+                             name="matchmaking").start()
         self.log("waiting for challenges (Ctrl+C: finish games and exit; "
                  "twice: resign and exit)")
         logged_wait = False
@@ -1384,7 +2125,8 @@ class Bot:
                 # challenges still being answered
                 with self.lock:
                     answering = self.challenges_open
-                waiting = self.busy() + answering
+                waiting = self.busy() + answering + \
+                    (1 if self.mm and self.mm.busy() else 0)
                 if waiting:
                     if not logged_wait:
                         logged_wait = True
@@ -1504,6 +2246,51 @@ def build_parser():
                    "e.g. 3+2 or 0.5+0 (default %(default)s)")
     g.add_argument("--rated", action="store_true",
                    help="make the --challenge rated (default casual)")
+    g = p.add_argument_group(
+        "matchmaking (optional)",
+        "Bots cannot join the Lichess lobby/seek pool; with --matchmaking "
+        "the bot challenges other online bots itself while it is idle. One "
+        "challenge at a time; the token needs the challenge:write scope.")
+    g.add_argument("--matchmaking", action="store_true",
+                   help="challenge online bots when idle (default off)")
+    g.add_argument("--mm-tc", default="3+2,5+3", metavar="LIST",
+                   help="comma-separated time controls, minutes+seconds; "
+                   "each challenge picks one at random (default "
+                   "%(default)s). Ones our own policy would decline are "
+                   "dropped; none left = refuse to start")
+    g.add_argument("--mm-rated", action="store_true",
+                   help="send rated challenges (default casual)")
+    g.add_argument("--mm-rating-range", type=int, default=300, metavar="N",
+                   help="only challenge bots rated within +/-N of our "
+                   "rating for that speed (1500 if we have no established "
+                   "rating; default %(default)s)")
+    g.add_argument("--mm-idle", type=float, default=60, metavar="SEC",
+                   help="idle time after startup or the last game before "
+                   "challenging (default %(default)s, minimum 10)")
+    g.add_argument("--mm-timeout", type=float, default=60, metavar="SEC",
+                   help="cancel a challenge not accepted within SEC "
+                   "(default %(default)s, minimum 15)")
+    g.add_argument("--mm-decline-cooldown", type=float, default=3600,
+                   metavar="SEC",
+                   help="leave a bot alone this long after it declined or "
+                   "ignored our challenge (default %(default)s)")
+    r = g.add_mutually_exclusive_group()
+    r.add_argument("--mm-avoid-repeat", dest="mm_avoid_repeat",
+                   action="store_true", default=True,
+                   help="never challenge the previous game's opponent "
+                   "(default)")
+    r.add_argument("--mm-allow-repeat", dest="mm_avoid_repeat",
+                   action="store_false",
+                   help="allow challenging the previous opponent again")
+    g.add_argument("--mm-block", default="", metavar="LIST",
+                   help="comma-separated usernames never to challenge "
+                   "(case-insensitive)")
+    g.add_argument("--mm-max-online", type=int, default=200, metavar="N",
+                   help="how many online bots to fetch (default "
+                   "%(default)s)")
+    g.add_argument("--mm-max-per-hour", type=int, default=20, metavar="N",
+                   help="send at most N matchmaking challenges per hour "
+                   "(default %(default)s)")
     g = p.add_argument_group("logging")
     g.add_argument("--log-file", metavar="PATH",
                    help="also append the log to this file")

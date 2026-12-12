@@ -6,6 +6,18 @@ bot's moves (turn + legality via tests_support.chessutil), plays the
 opponent (first legal move) and records every request in `requests`.
 Protocol violations (move out of turn, illegal move, bad auth) go to
 `errors`.
+
+Matchmaking: `online_bots` is the list served by /api/bot/online;
+`mm_outcomes` scripts what a challenged bot does (by lower-case username):
+("accept", {FakeGame kwargs}) -> gameStart and a game, ("decline", reason)
+-> challengeDeclined event, "ignore" -> nothing (the bot must cancel).
+Challenges to users not in `mm_outcomes` get the old canned answer.
+Without "challenge:write" in `scopes`, creating a challenge returns 403.
+Failure knobs: `mm_start_delay` (accepted -> gameStart delay, event-stream
+latency), `mm_drop_create` (users whose challenge is created and echoed but
+the POST gets no response), `online_stall` (s of keep-alive lines before
+/api/bot/online sends anything), `bad_clock_limits` (clock.limit values
+answered with HTTP 400 like Lichess's form validation).
 """
 
 import json
@@ -23,8 +35,10 @@ class FakeGame:
                  end_ply=10, end_status="resign", opponent_delay=0.01,
                  draw_offer_at=None, gone_at=None, disconnect_at=(),
                  opponent_title=None, clock=(60000, 1000), rated=False,
-                 drop_response_at=(), move_429=0, opp_resign_at=None):
+                 drop_response_at=(), move_429=0, opp_resign_at=None,
+                 opponent_id="opponent"):
         self.id = gid
+        self.opponent_id = opponent_id
         self.bot_color = bot_color
         self.initial_fen = initial_fen
         self.end_ply = end_ply
@@ -75,7 +89,8 @@ class FakeGame:
 
     def full(self, bot_id):
         bot = {"id": bot_id, "name": bot_id, "title": "BOT", "rating": 1500}
-        opp = {"id": "opponent", "name": "Opponent", "rating": 1600,
+        opp = {"id": self.opponent_id, "name": self.opponent_id.title(),
+               "rating": 1600,
                "title": self.opponent_title}
         white, black = (bot, opp) if self.bot_color == "white" else (opp, bot)
         st = self.state()
@@ -103,6 +118,16 @@ class FakeLichess:
         self.challenge_games = {}   # challenge id -> FakeGame started on accept
         self.rate_limit = {}        # path -> number of 429s still to return
         self.start_delay = 0.05     # accept -> gameStart delay (s)
+        self.online_bots = []       # /api/bot/online
+        self.mm_outcomes = {}       # username.lower() -> scripted answer
+        self.answer_delay = 0.1     # challenged bot answers after (s)
+        self.out_challenges = {}    # our challenges: id -> {user, status}
+        self.scopes = {"bot:play", "challenge:write"}
+        self.mm_start_delay = 0.0
+        self.mm_drop_create = set()
+        self.online_stall = None
+        self.bad_clock_limits = set()
+        self.mm_counter = 0
         self.events = queue.Queue()
         self.lock = threading.Lock()
         self.closed = False
@@ -153,6 +178,23 @@ class FakeLichess:
             "challenger": {"id": challenger, "name": challenger.title(),
                            "title": title, "rating": 1700},
             "destUser": {"id": self.account["id"]}}})
+
+    @staticmethod
+    def bot_user(name, rating=1500, speed="blitz", prov=False, **extra):
+        perf = {"rating": rating, "games": 0 if prov else 100}
+        if prov:
+            perf["prov"] = True
+        u = {"id": name.lower(), "username": name, "title": "BOT",
+             "perfs": {speed: perf}}
+        u.update(extra)
+        return u
+
+    def challenge_posts(self, user=None):
+        """POSTs creating a challenge (not accept/decline/cancel)."""
+        return [r for r in self.posts("/api/challenge/")
+                if len(r["path"].strip("/").split("/")) == 3 and
+                (user is None or r["path"].split("/")[3].lower() ==
+                 user.lower())]
 
     def posts(self, prefix=""):
         return [r for r in self.requests
@@ -249,6 +291,23 @@ class FakeLichess:
         except (BrokenPipeError, ConnectionResetError, OSError):
             return
 
+    def _stalled_stream(self, h, items):
+        h.send_response(200)
+        h.send_header("Content-Type", "application/x-ndjson")
+        h.end_headers()
+        end = time.time() + self.online_stall
+        try:
+            while time.time() < end and not self.closed:
+                h.wfile.write(b"\n")   # keep-alive only
+                h.wfile.flush()
+                time.sleep(0.1)
+            for ev in items:
+                h.wfile.write((json.dumps(ev) + "\n").encode())
+            h.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            return
+        h.close_connection = True
+
     def _handle(self, h, method):
         parsed = urllib.parse.urlsplit(h.path)
         path, query = parsed.path, urllib.parse.parse_qs(parsed.query)
@@ -280,6 +339,13 @@ class FakeLichess:
         bot_id = self.account["id"]
         if method == "GET" and parts == ["api", "account"]:
             return self._send(h, 200, self.account)
+        if method == "GET" and parts == ["api", "bot", "online"]:
+            nb = int(rec["query"].get("nb", 50))
+            q = queue.Queue()
+            q.put(None)
+            if self.online_stall:
+                return self._stalled_stream(h, list(self.online_bots)[:nb])
+            return self._stream(h, list(self.online_bots)[:nb], q)
         if method == "GET" and parts == ["api", "stream", "event"]:
             return self._stream(h, [], self.events)
         if method == "GET" and parts[:4] == ["api", "bot", "game", "stream"]:
@@ -307,14 +373,95 @@ class FakeLichess:
                 g = self.challenge_games.pop(cid)
                 threading.Timer(self.start_delay, self.add_game,
                                 args=(g,)).start()
+            if action == "cancel":
+                with self.lock:
+                    oc = self.out_challenges.get(cid)
+                    ok = oc is not None and oc["status"] == "created"
+                    if ok:
+                        oc["status"] = "canceled"
+                if not ok:
+                    return self._send(h, 404, {"error": "No such challenge"})
+                self._send(h, 200)
+                self.push_event({"type": "challengeCanceled", "challenge": {
+                    "id": cid, "status": "canceled",
+                    "destUser": {"id": oc["user"]}}})
+                return
             return self._send(h, 200)
         if parts[:2] == ["api", "challenge"] and len(parts) == 3:
-            return self._send(h, 200, {"challenge": {
-                "id": "out" + parts[2][:4], "status": "created"}})
+            return self._create_challenge(h, parts[2], form)
         if parts[:3] == ["api", "bot", "game"] and len(parts) >= 5:
             return self._game_post(h, self.games.get(parts[3]), parts[4:],
                                    form, rec)
         return self._send(h, 404, {"error": "not found"})
+
+    def _create_challenge(self, h, user, form):
+        if "challenge:write" not in self.scopes:
+            return self._send(h, 403, {"error": "Missing scope"})
+        if int(form.get("clock.limit", 0)) in self.bad_clock_limits:
+            return self._send(h, 400, {"clock.limit": ["Invalid value"]})
+        outcome = self.mm_outcomes.get(user.lower())
+        if outcome is None:
+            return self._send(h, 200, {"challenge": {
+                "id": "out" + user[:4], "status": "created"}})
+        with self.lock:
+            self.mm_counter += 1
+            cid = "mm%06d" % self.mm_counter
+            self.out_challenges[cid] = {"user": user.lower(),
+                                        "status": "created", "form": form}
+        bot_id = self.account["id"]
+        # newer Lichess answers with the challenge itself (older: wrapped)
+        if user.lower() in self.mm_drop_create:
+            h.close_connection = True   # created, but no response
+        else:
+            self._send(h, 200, {"id": cid, "status": "created",
+                                "challenger": {"id": bot_id},
+                                "destUser": {"id": user.lower()}})
+        # Lichess echoes our own challenge on our event stream
+        self.push_event({"type": "challenge", "challenge": {
+            "id": cid, "variant": {"key": "standard"},
+            "rated": form.get("rated") == "true", "speed": "blitz",
+            "timeControl": {"type": "clock",
+                            "limit": int(form.get("clock.limit", 0)),
+                            "increment": int(form.get("clock.increment",
+                                                      0))},
+            "color": "random",
+            "challenger": {"id": bot_id, "name": self.account["username"],
+                           "title": "BOT", "rating": 1500},
+            "destUser": {"id": user.lower()}}})
+        if outcome == "ignore":
+            return
+        kind, arg = outcome
+
+        def answer():
+            with self.lock:
+                oc = self.out_challenges[cid]
+                if oc["status"] != "created":
+                    return
+                oc["status"] = "accepted" if kind == "accept" \
+                    else "declined"
+            if kind == "accept":
+                kw = dict(arg or {})
+                kw.setdefault("opponent_id", user.lower())
+                g = FakeGame(cid, **kw)
+                if self.mm_start_delay:
+                    with self.lock:
+                        self.games[cid] = g   # accepted: the game exists
+                    t2 = threading.Timer(self.mm_start_delay, self.add_game,
+                                         args=(g,))
+                    t2.daemon = True
+                    t2.start()
+                else:
+                    self.add_game(g)
+            else:
+                self.push_event({"type": "challengeDeclined", "challenge": {
+                    "id": cid, "status": "declined",
+                    "destUser": {"id": user.lower()},
+                    "declineReason": "I'm not accepting challenges at the "
+                    "moment." if arg is None else arg,
+                    "declineReasonKey": arg or "generic"}})
+        t = threading.Timer(self.answer_delay, answer)
+        t.daemon = True
+        t.start()
 
     def _game_post(self, h, game, rest, form, rec):
         if game is None:

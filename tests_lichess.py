@@ -726,8 +726,627 @@ def test_miniboard():
 def test_help_mentions_flags():
     h = lb.build_parser().format_help()
     for flag in ("--upgrade", "--option", "--max-games", "--no-bots",
-                 "--challenge", "--draw-accept-cp", "--server"):
+                 "--challenge", "--draw-accept-cp", "--server",
+                 "--matchmaking", "--mm-tc", "--mm-rated",
+                 "--mm-rating-range", "--mm-idle", "--mm-timeout",
+                 "--mm-decline-cooldown", "--mm-avoid-repeat",
+                 "--mm-allow-repeat", "--mm-block", "--mm-max-online",
+                 "--mm-max-per-hour"):
         check(flag in h, "help has " + flag)
+
+
+# ---------------------------------------------------------------------------
+# matchmaking
+
+MM = ["--matchmaking", "--mm-idle", "0.1", "--mm-tc", "3+2"]
+
+# The real etiquette floors and back-offs (15 s gaps, 10 s minimum idle,
+# 60 s after a 429, ...) would make the tests slow: shrink them here; the
+# tests that check the floors themselves put the real values back.
+REAL_MM = {k: getattr(lb, k) for k in (
+    "MM_RETRY_GAP", "MM_MAX_GAP", "MM_MIN_IDLE", "MM_MIN_TIMEOUT",
+    "MM_MIN_429_PAUSE", "MM_MAX_429_PAUSE", "MM_FETCH_TIMEOUT",
+    "MM_CANCEL_RETRY")}
+FAST_MM = {"MM_RETRY_GAP": 0.05, "MM_MAX_GAP": 0.4, "MM_MIN_IDLE": 0.0,
+           "MM_MIN_TIMEOUT": 0.0, "MM_MIN_429_PAUSE": 0.0,
+           "MM_MAX_429_PAUSE": 5.0, "MM_FETCH_TIMEOUT": 15.0,
+           "MM_CANCEL_RETRY": 0.2}
+
+
+class mm_consts:
+    """with mm_consts(MM_RETRY_GAP=...): temporarily set lb constants."""
+
+    def __init__(self, **kw):
+        self.kw = kw
+
+    def __enter__(self):
+        self.old = {k: getattr(lb, k) for k in self.kw}
+        for k, v in self.kw.items():
+            setattr(lb, k, v)
+
+    def __exit__(self, *exc):
+        for k, v in self.old.items():
+            setattr(lb, k, v)
+
+
+for _k, _v in FAST_MM.items():
+    setattr(lb, _k, _v)
+
+
+def test_mm_speed_and_tc_parsing():
+    cases = [((15, 0), "ultraBullet"), ((0, 1), "bullet"),
+             ((60, 0), "bullet"), ((60, 3), "blitz"), ((180, 2), "blitz"),
+             ((300, 3), "blitz"), ((300, 5), "rapid"), ((600, 0), "rapid"),
+             ((900, 10), "rapid"), ((1500, 0), "classical"),
+             ((1800, 30), "classical")]
+    for (base, inc), want in cases:
+        got = lb.speed_of(base, inc)
+        check(got == want, "%s+%s -> %s, want %s" % (base, inc, got, want))
+    check(lb.parse_tc_list("3+2, 5+3,3+2") == [(180, 2), (300, 3)],
+          "tc list")
+    check(lb.parse_tc_list("0.5+0") == [(30, 0)], "fractional minutes")
+    for bad in ("", ",", "3", "3+x", "a+1", "3+-1"):
+        try:
+            lb.parse_tc_list(bad)
+            raise AssertionError("accepted %r" % bad)
+        except ValueError:
+            pass
+    ok, bad = lb.matchmaking_tcs(_args("--mm-tc", "0.25+0,3+2,60+0,5+45"),
+                                 lb.Policy(_args()))
+    check(ok == [(180, 2)] and [r for _, r in bad] ==
+          ["ultraBullet: bots may not play it", "tooSlow", "tooSlow"],
+          "validated: %s %s" % (ok, bad))
+    ok, bad = lb.matchmaking_tcs(_args("--mm-tc", "1+0,3+2"),
+                                 lb.Policy(_args("--min-base", "120")))
+    check(ok == [(180, 2)] and bad[0][1] == "tooFast", "min-base")
+    ok, _ = lb.matchmaking_tcs(_args("--mm-rated"),
+                               lb.Policy(_args("--casual-only")))
+    check(ok == [], "rated vs --casual-only")
+    ok, _ = lb.matchmaking_tcs(_args(), lb.Policy(_args("--rated-only")))
+    check(ok == [], "casual vs --rated-only")
+
+
+def test_mm_rating_and_candidates():
+    acc = {"perfs": {"blitz": {"rating": 1800, "games": 40},
+                     "bullet": {"rating": 2000, "games": 3, "prov": True}}}
+    check(lb.our_rating(acc, "blitz") == (1800, True), "established")
+    check(lb.our_rating(acc, "bullet") == (1500, False), "provisional")
+    check(lb.our_rating(acc, "rapid") == (1500, False), "no rating")
+    check(lb.our_rating({}, "blitz") == (1500, False), "no perfs")
+    U = FakeLichess.bot_user
+    online = [U("Near", 1700), U("Far", 2200), U("Low", 1490),
+              U("Edge", 1500), U("Prov", 1800, prov=True),
+              U("NoBlitz", 1800, speed="bullet"),
+              U("Tos", 1800, tosViolation=True),
+              U("Closed", 1800, disabled=True),
+              U("ZimuaBot", 1800), U("Blocked", 1800), U("Cool", 1800),
+              U("LastOne", 1800), {"id": "human", "username": "Human",
+                                   "title": "GM", "perfs": {}},
+              "junk", U("Near", 1700)]
+    exclude = {"zimuabot", "blocked", "cool", "lastone"}
+    got = lb.mm_candidates(online, "blitz", 1500, 2100, exclude)
+    names = [c["name"] for c in got]
+    check(names == ["Near", "Edge", "Prov", "NoBlitz"], "candidates %s"
+          % names)
+    by = {c["name"]: c for c in got}
+    check(by["Prov"]["prov"] and by["NoBlitz"]["prov"] and
+          by["NoBlitz"]["rating"] == 1500 and not by["Near"]["prov"],
+          "provisional flags %s" % got)
+    # block list matches the username case-insensitively, even if the id
+    # differs
+    got = lb.mm_candidates([U("Someone", 1500)], "blitz", 0, 3000,
+                           {"someone"})
+    check(got == [], "blocked by name")
+    # weighted choice prefers established ratings (3:1)
+    import random
+    rng = random.Random(1)
+    cands = [{"name": "a", "prov": False}, {"name": "b", "prov": True}]
+    n = sum(lb.pick_candidate(cands, rng)["name"] == "a"
+            for _ in range(2000))
+    check(1300 < n < 1700, "weighting %d/2000" % n)
+
+
+def _mm_srv():
+    srv = FakeLichess()
+    srv.account["perfs"] = {"blitz": {"rating": 1600, "games": 50}}
+    return srv
+
+
+def test_mm_refuses_bad_config():
+    for extra, msg in ((["--mm-tc", "0.25+0,60+0"], "refusing to start"),
+                       (["--mm-rated", "--casual-only"],
+                        "refusing to start"),
+                       (["--no-bots"], "--no-bots"),
+                       (["--mm-tc", "3+x"], "bad time control")):
+        srv = _mm_srv()
+        try:
+            run = Run(srv, ["--matchmaking"] + extra)
+            check(run.join() == 2 and msg in run.text(), "refused %s"
+                  % extra, run)
+            check(not srv.requests, "no requests before validation", run)
+        finally:
+            srv.close()
+
+
+def test_mm_cycle_plays_game():
+    srv = _mm_srv()
+    try:
+        srv.online_bots = [srv.bot_user("ZimuaBot", 1600),
+                           srv.bot_user("TooStrong", 2500),
+                           srv.bot_user("Partner", 1700)]
+        srv.mm_outcomes = {"partner": ("accept", {"bot_color": "white",
+                                                  "end_ply": 6})}
+        run = Run(srv, MM + ["--max-total-games", "1", "--mm-rated"])
+        check(run.join() == 0, "exit", run)
+        posts = srv.challenge_posts()
+        check(len(posts) == 1 and posts[0]["path"] ==
+              "/api/challenge/Partner", "one challenge: %s"
+              % [p["path"] for p in posts], run)
+        check(posts[0]["form"] == {"clock.limit": "180",
+                                   "clock.increment": "2", "rated": "true",
+                                   "color": "random", "variant": "standard"},
+              "form %s" % posts[0]["form"], run)
+        q = [r["query"] for r in srv.requests
+             if r["path"] == "/api/bot/online"]
+        check(q and q[0].get("nb") == "200", "online query %s" % q, run)
+        g = srv.games["mm000001"]
+        check(g.status == "resign" and len(g.bot_moves) == 3 and
+              not srv.errors, "game played %s" % srv.errors, run)
+        t = run.text()
+        check("matchmaking: challenged Partner (1700) 3+2 rated" in t and
+              "matchmaking: Partner accepted our challenge" in t and
+              "matchmaking on: 3+2 (blitz)" in t, "logged", run)
+        check(not srv.posts("/api/challenge/mm000001/accept"),
+              "own echoed challenge not accepted", run)
+    finally:
+        srv.close()
+
+
+def test_mm_decline_cooldown_then_other():
+    srv = _mm_srv()
+    try:
+        srv.online_bots = [srv.bot_user("NoA", 1600),
+                           srv.bot_user("NoB", 1650),
+                           srv.bot_user("Yes", 1550)]
+        srv.mm_outcomes = {"noa": ("decline", "later"),
+                           "nob": ("decline", "casual"),
+                           "yes": ("accept", {"end_ply": 4})}
+        run = Run(srv, MM + ["--max-total-games", "1"])
+        check(run.join() == 0, "exit", run)
+        names = [p["path"].split("/")[3] for p in srv.challenge_posts()]
+        check(names[-1] == "Yes" and len(names) == len(set(names)),
+              "never re-challenged a decliner: %s" % names, run)
+        t = run.text()
+        for n in names[:-1]:
+            check("matchmaking: %s declined our challenge" % n in t,
+                  "decline logged", run)
+    finally:
+        srv.close()
+    # all decline: each challenged once, then "no suitable opponent"
+    srv = _mm_srv()
+    try:
+        srv.online_bots = [srv.bot_user("NoA", 1600),
+                           srv.bot_user("NoB", 1650)]
+        srv.mm_outcomes = {"noa": ("decline", "later"),
+                           "nob": ("decline", None)}
+        run = Run(srv, MM)
+        run.wait(lambda: "no suitable opponent" in run.text(),
+                 what="no opponent left")
+        time.sleep(0.4)
+        names = sorted(p["path"].split("/")[3]
+                       for p in srv.challenge_posts())
+        check(names == ["NoA", "NoB"], "once each: %s" % names, run)
+        check("declined our challenge mm000001 (later)" in run.text() or
+              "declined our challenge mm000002 (later)" in run.text(),
+              "reason logged", run)
+        check(run.stop(hard=False) == 0, "graceful exit", run)
+    finally:
+        srv.close()
+
+
+def test_mm_ignored_timeout_cancel():
+    srv = _mm_srv()
+    try:
+        srv.online_bots = [srv.bot_user("Sleepy", 1600)]
+        srv.mm_outcomes = {"sleepy": "ignore"}
+        run = Run(srv, MM + ["--mm-timeout", "0.5"])
+        run.wait(lambda: srv.posts("/api/challenge/mm000001/cancel"),
+                 what="cancel")
+        sent = srv.challenge_posts()[0]["time"]
+        cancel = srv.posts("/api/challenge/mm000001/cancel")[0]["time"]
+        check(cancel - sent >= 0.45, "cancelled after timeout %.2f"
+              % (cancel - sent), run)
+        run.wait(lambda: "no suitable opponent" in run.text(),
+                 what="cooldown after timeout")
+        check(len(srv.challenge_posts()) == 1, "not re-challenged", run)
+        check("not accepted within 0.5s: cancelled" in run.text(),
+              "timeout logged", run)
+        check(run.stop(hard=False) == 0, "exit", run)
+        check(not srv.errors, "errors %s" % srv.errors, run)
+    finally:
+        srv.close()
+
+
+def test_mm_missing_scope_disables():
+    srv = _mm_srv()
+    try:
+        srv.scopes = {"bot:play"}
+        srv.online_bots = [srv.bot_user("Partner", 1600)]
+        srv.mm_outcomes = {"partner": ("accept", {})}
+        g = FakeGame("inc00001", "black", end_ply=5)
+        srv.challenge_games["inc00001"] = g
+        run = Run(srv, MM + ["--max-total-games", "1"])
+        run.wait(lambda: "Matchmaking is DISABLED" in run.text(),
+                 what="disabled")
+        check("challenge:write" in run.text(), "explains scope", run)
+        srv.challenge_event("inc00001")
+        check(run.join() == 0, "exit", run)
+        check(g.status == "resign" and len(g.bot_moves) == 2,
+              "incoming game played", run)
+        check(len(srv.challenge_posts()) == 1, "tried once only", run)
+        check(run.text().count("Matchmaking is DISABLED") == 1, "once", run)
+    finally:
+        srv.close()
+
+
+def test_mm_no_challenge_while_playing():
+    srv = _mm_srv()
+    try:
+        srv.online_bots = [srv.bot_user("Sleepy", 1600)]
+        srv.mm_outcomes = {"sleepy": "ignore"}
+        g = FakeGame("busy0001", "white", opponent_delay=None, end_ply=50)
+        srv.add_game(g)
+        run = Run(srv, MM + ["--mm-idle", "0.3"])
+        run.wait(lambda: g.bot_moves, what="first move")
+        time.sleep(0.8)
+        check(not srv.challenge_posts() and not
+              [r for r in srv.requests if r["path"] == "/api/bot/online"],
+              "no matchmaking during a game", run)
+        srv.finish(g, "resign", "white")
+        t_end = time.time()
+        run.wait(lambda: srv.challenge_posts(), what="challenge after game")
+        check(srv.challenge_posts()[0]["time"] - t_end >= 0.25,
+              "waited --mm-idle after the game", run)
+        check(run.stop(hard=False) == 0, "exit", run)
+    finally:
+        srv.close()
+
+
+def test_mm_graceful_stop_cancels_pending():
+    srv = _mm_srv()
+    try:
+        srv.online_bots = [srv.bot_user("Sleepy", 1600)]
+        srv.mm_outcomes = {"sleepy": "ignore"}
+        run = Run(srv, MM)
+        run.wait(lambda: "matchmaking: challenged Sleepy" in run.text(),
+                 what="challenge")
+        run.bot.request_stop()
+        check(run.join() == 0, "exit", run)
+        check(len(srv.posts("/api/challenge/mm000001/cancel")) == 1,
+              "pending challenge cancelled", run)
+        check(srv.out_challenges["mm000001"]["status"] == "canceled",
+              "server side", run)
+    finally:
+        srv.close()
+    # hard stop cancels as well
+    srv = _mm_srv()
+    try:
+        srv.online_bots = [srv.bot_user("Sleepy", 1600)]
+        srv.mm_outcomes = {"sleepy": "ignore"}
+        run = Run(srv, MM)
+        run.wait(lambda: "matchmaking: challenged Sleepy" in run.text(),
+                 what="challenge")
+        check(run.stop(hard=True) == 130, "hard exit", run)
+        check(len(srv.posts("/api/challenge/mm000001/cancel")) == 1,
+              "cancelled on hard stop", run)
+    finally:
+        srv.close()
+
+
+def test_mm_incoming_accepted_cancels_outgoing():
+    srv = _mm_srv()
+    try:
+        srv.online_bots = [srv.bot_user("Sleepy", 1600)]
+        srv.mm_outcomes = {"sleepy": "ignore"}
+        g = FakeGame("inc00002", "white", end_ply=6)
+        srv.challenge_games["inc00002"] = g
+        run = Run(srv, MM + ["--max-total-games", "1"])
+        run.wait(lambda: "matchmaking: challenged Sleepy" in run.text(),
+                 what="challenge")
+        srv.challenge_event("inc00002")
+        check(run.join() == 0, "exit", run)
+        check(len(srv.posts("/api/challenge/mm000001/cancel")) == 1,
+              "outgoing cancelled", run)
+        acc = srv.posts("/api/challenge/inc00002/accept")[0]["time"]
+        can = srv.posts("/api/challenge/mm000001/cancel")[0]["time"]
+        check(can >= acc, "cancel after accept", run)
+        check(g.status == "resign" and len(g.bot_moves) == 3 and
+              not srv.errors, "incoming game played", run)
+        check("incoming challenge" in run.text(), "logged", run)
+    finally:
+        srv.close()
+
+
+def test_mm_avoid_repeat():
+    srv = _mm_srv()
+    try:
+        srv.online_bots = [srv.bot_user("Partner", 1600)]
+        srv.mm_outcomes = {"partner": ("accept", {"end_ply": 4})}
+        run = Run(srv, MM)
+        run.wait(lambda: srv.games.get("mm000001") and
+                 srv.games["mm000001"].status != "started",
+                 what="first game")
+        run.wait(lambda: "no suitable opponent" in run.text(),
+                 what="no repeat")
+        check(len(srv.challenge_posts()) == 1, "not challenged again", run)
+        check(run.stop(hard=False) == 0, "exit", run)
+    finally:
+        srv.close()
+    srv = _mm_srv()
+    try:
+        srv.online_bots = [srv.bot_user("Partner", 1600)]
+        srv.mm_outcomes = {"partner": ("accept", {"end_ply": 4})}
+        run = Run(srv, MM + ["--mm-allow-repeat", "--max-total-games", "2"])
+        check(run.join() == 0, "exit", run)
+        check(len(srv.challenge_posts("Partner")) == 2 and
+              srv.games["mm000002"].status == "resign", "two games", run)
+    finally:
+        srv.close()
+
+
+def test_mm_block_and_rating_fallback():
+    srv = FakeLichess()   # no perfs at all: 1500 +/- range
+    try:
+        srv.online_bots = [srv.bot_user("Blocked", 1500),
+                           srv.bot_user("Strong", 1900),
+                           srv.bot_user("Ok", 1750)]
+        srv.mm_outcomes = {"ok": ("accept", {"end_ply": 4})}
+        run = Run(srv, MM + ["--mm-block", "BLOCKED,someone",
+                             "--mm-rating-range", "250",
+                             "--max-total-games", "1"])
+        check(run.join() == 0, "exit", run)
+        check([p["path"] for p in srv.challenge_posts()] ==
+              ["/api/challenge/Ok"], "only Ok", run)
+        check("blocked: blocked, someone" in run.text(), "describe", run)
+    finally:
+        srv.close()
+    srv = FakeLichess()
+    try:
+        srv.online_bots = [srv.bot_user("Strong", 1900)]
+        run = Run(srv, MM + ["--mm-rating-range", "250"])
+        run.wait(lambda: "no suitable opponent" in run.text(), what="none")
+        check("no blitz rating of ours: assuming 1500" in run.text() and
+              "blitz 1250-1750" in run.text(), "fallback logged", run)
+        check(run.stop(hard=False) == 0, "exit", run)
+    finally:
+        srv.close()
+
+
+def test_mm_rate_limited_challenge_backs_off():
+    srv = _mm_srv()
+    try:
+        srv.online_bots = [srv.bot_user("Partner", 1600)]
+        srv.mm_outcomes = {"partner": ("accept", {"end_ply": 4})}
+        srv.rate_limit["/api/challenge/Partner"] = 1
+        run = Run(srv, MM + ["--max-total-games", "1",
+                             "--rate-limit-wait", "0.6"])
+        check(run.join() == 0, "exit", run)
+        t = [p["time"] for p in srv.challenge_posts()]
+        check(len(t) == 2 and t[1] - t[0] >= 0.55, "backoff %s" % t, run)
+        check("pausing matchmaking for 0.6s" in run.text(), "logged", run)
+    finally:
+        srv.close()
+
+
+def test_mm_stop_while_accepted_plays_game():
+    # the opponent accepts, the gameStart is late (event-stream latency) and
+    # a graceful stop comes in between: the cancel fails, the bot must wait
+    # for the game and play it instead of exiting
+    srv = _mm_srv()
+    try:
+        srv.online_bots = [srv.bot_user("Late", 1600)]
+        srv.mm_outcomes = {"late": ("accept", {"end_ply": 4})}
+        srv.answer_delay = 0.3
+        srv.mm_start_delay = 0.6
+        run = Run(srv, MM)
+        run.wait(lambda: srv.out_challenges.get("mm000001", {})
+                 .get("status") == "accepted", what="accepted")
+        run.bot.request_stop()
+        check(run.join() == 0, "exit", run)
+        g = srv.games["mm000001"]
+        check(g.status == "resign" and len(g.bot_moves) == 2 and
+              not srv.errors, "game played, not abandoned %s %s"
+              % (g.status, srv.errors), run)
+        t = run.text()
+        check("may just have been accepted" in t and
+              "Late accepted our challenge" in t, "logged", run)
+    finally:
+        srv.close()
+
+
+def test_mm_lost_create_response_adopted():
+    # the challenge is created but the POST gets no answer: no second
+    # challenge while it may be open; its echo is adopted and cancelled
+    srv = _mm_srv()
+    try:
+        srv.online_bots = [srv.bot_user("Lost", 1600)]
+        srv.mm_outcomes = {"lost": "ignore", "other": "ignore"}
+        srv.mm_drop_create = {"lost"}
+        run = Run(srv, MM + ["--mm-timeout", "0.5"])
+        run.wait(lambda: srv.challenge_posts(), what="first challenge")
+        srv.online_bots.append(srv.bot_user("Other", 1600))
+        run.wait(lambda: len(srv.challenge_posts()) >= 2,
+                 what="second challenge")
+        posts = srv.challenge_posts()
+        check(posts[0]["path"].endswith("/Lost") and
+              posts[1]["path"].endswith("/Other"),
+              "never re-challenged Lost: %s" % [p["path"] for p in posts],
+              run)
+        cancels = srv.posts("/api/challenge/mm000001/cancel")
+        check(cancels and cancels[0]["time"] < posts[1]["time"] and
+              srv.out_challenges["mm000001"]["status"] == "canceled",
+              "orphan cancelled before the next challenge", run)
+        check("found our challenge mm000001" in run.text(), "adopted", run)
+        run.bot.request_stop()
+        check(run.join() == 0, "exit", run)
+        check(all(c["status"] != "created"
+                  for c in srv.out_challenges.values()),
+              "nothing left open %s" % srv.out_challenges, run)
+    finally:
+        srv.close()
+
+
+def test_mm_declined_incoming_do_not_reset_idle():
+    srv = _mm_srv()
+    try:
+        srv.online_bots = [srv.bot_user("Sleepy", 1600)]
+        srv.mm_outcomes = {"sleepy": "ignore"}
+        run = Run(srv, MM + ["--mm-idle", "1.0"])
+        t0 = time.time()
+        i = 0
+        while time.time() - t0 < 3 and not srv.challenge_posts():
+            i += 1
+            srv.challenge_event("v%07d" % i, variant="chess960")
+            time.sleep(0.3)
+        check(srv.challenge_posts(), "challenged despite %d declined "
+              "incoming challenges" % i, run)
+        check(srv.posts("/api/challenge/v0000001/decline"), "declined", run)
+        check(run.stop(hard=False) == 0, "exit", run)
+    finally:
+        srv.close()
+
+
+def test_mm_online_stall_bounded():
+    srv = _mm_srv()
+    try:
+        srv.online_bots = [srv.bot_user("Sleepy", 1600)]
+        srv.online_stall = 1.5   # keep-alive lines only
+        with mm_consts(MM_FETCH_TIMEOUT=0.5):
+            run = Run(srv, MM)
+            run.wait(lambda: "cannot fetch online bots" in run.text(),
+                     what="fetch deadline")
+            check("took too long" in run.text(), "deadline logged", run)
+            run.wait(lambda: len([r for r in srv.requests if r["path"] ==
+                                  "/api/bot/online"]) >= 2, what="refetch")
+            t = time.time()
+            run.bot.request_stop()
+            check(run.join() == 0, "exit", run)
+            check(time.time() - t < 1.5, "stop not held up by the fetch "
+                  "(%.2fs)" % (time.time() - t), run)
+        check(not srv.challenge_posts(), "no challenge", run)
+    finally:
+        srv.close()
+
+
+def test_mm_floors_and_request_rate():
+    srv = _mm_srv()
+    try:
+        srv.online_bots = [srv.bot_user("Sleepy", 1600)]
+        with mm_consts(**REAL_MM):
+            run = Run(srv, ["--matchmaking", "--mm-idle", "0",
+                            "--mm-timeout", "0"])
+            run.wait(lambda: "waiting for challenges" in run.text(),
+                     what="start")
+            time.sleep(0.8)
+            check(run.stop(hard=False) == 0, "exit", run)
+        t = run.text()
+        check("--mm-idle 0 raised to 10 s" in t and
+              "--mm-timeout 0 raised to 15 s" in t, "clamped", run)
+        check(not [r for r in srv.requests
+                   if r["path"] == "/api/bot/online"], "idle floor", run)
+    finally:
+        srv.close()
+    # nothing to challenge, --mm-idle 0: the retry gap still applies
+    srv = _mm_srv()
+    try:
+        srv.online_bots = [srv.bot_user("Strong", 2900)]
+        with mm_consts(MM_RETRY_GAP=0.5):
+            run = Run(srv, MM + ["--mm-idle", "0"])
+            time.sleep(1.6)
+            n = len([r for r in srv.requests
+                     if r["path"] == "/api/bot/online"])
+            check(1 <= n <= 4, "%d fetches in 1.6s" % n, run)
+            check(run.stop(hard=False) == 0, "exit", run)
+    finally:
+        srv.close()
+
+
+def test_mm_cancel_429_keeps_one_challenge():
+    srv = _mm_srv()
+    try:
+        srv.online_bots = [srv.bot_user("S1", 1600), srv.bot_user("S2", 1600)]
+        srv.mm_outcomes = {"s1": "ignore", "s2": "ignore"}
+        srv.rate_limit["/api/challenge/mm000001/cancel"] = 1
+        run = Run(srv, MM + ["--mm-timeout", "0.3", "--rate-limit-wait",
+                             "0.6"])
+        run.wait(lambda: len(srv.challenge_posts()) >= 2, timeout=10,
+                 what="second challenge")
+        cancels = srv.posts("/api/challenge/mm000001/cancel")
+        second = srv.challenge_posts()[1]["time"]
+        check(len(cancels) == 2 and cancels[1]["time"] - cancels[0]["time"]
+              >= 0.55, "cancel retried after the 429 pause", run)
+        check(cancels[1]["time"] < second and
+              second - cancels[0]["time"] >= 0.55,
+              "no new challenge while the first was open", run)
+        check(run.stop(hard=False) == 0, "exit", run)
+        check(all(c["status"] != "created"
+                  for c in srv.out_challenges.values()),
+              "nothing left open %s" % srv.out_challenges, run)
+    finally:
+        srv.close()
+
+
+def test_mm_lichess_clock_validation():
+    ok, bad = lb.matchmaking_tcs(_args("--mm-tc", "1.2+0,3+2,3+61,200+0"),
+                                 lb.Policy(_args("--max-base", "20000")))
+    check(ok == [(180, 2)] and len(bad) == 3 and
+          all(r.startswith("Lichess") for _, r in bad), "%s %s" % (ok, bad))
+    check(lb.lichess_clock_ok(90, 0) and lb.lichess_clock_ok(15, 1) and
+          not lb.lichess_clock_ok(72, 0) and lb.lichess_clock_ok(10800, 60),
+          "clock rule")
+    srv = _mm_srv()
+    try:
+        run = Run(srv, ["--matchmaking", "--mm-tc", "1.2+0"])
+        check(run.join() == 2 and "refusing to start" in run.text() and
+              "Lichess only accepts" in run.text(), "refused", run)
+    finally:
+        srv.close()
+    # rejected at run time anyway: the time control is dropped, not the bot
+    srv = _mm_srv()
+    try:
+        srv.online_bots = [srv.bot_user("A", 1600), srv.bot_user("B", 1600)]
+        srv.mm_outcomes = {"a": "ignore", "b": "ignore"}
+        srv.bad_clock_limits = {180, 300}
+        run = Run(srv, MM[:-1] + ["3+2,5+3"])
+        run.wait(lambda: "matchmaking is DISABLED" in run.text(),
+                 what="disabled")
+        time.sleep(0.3)
+        lims = sorted(p["form"]["clock.limit"] for p in srv.challenge_posts())
+        check(lims == ["180", "300"], "each tc tried once: %s" % lims, run)
+        check(run.stop(hard=False) == 0, "exit", run)
+    finally:
+        srv.close()
+
+
+def test_mm_backoff_and_hourly_cap():
+    srv = _mm_srv()
+    try:
+        srv.online_bots = [srv.bot_user("N%d" % i, 1600) for i in range(6)]
+        srv.mm_outcomes = {"n%d" % i: ("decline", "later") for i in range(6)}
+        srv.answer_delay = 0.02
+        with mm_consts(MM_RETRY_GAP=0.3, MM_MAX_GAP=5.0):
+            run = Run(srv, MM + ["--mm-max-per-hour", "3"])
+            run.wait(lambda: "--mm-max-per-hour" in run.text(),
+                     what="hourly cap")
+            time.sleep(0.3)
+            t = [p["time"] for p in srv.challenge_posts()]
+            check(len(t) == 3, "capped at 3: %d" % len(t), run)
+            check(t[1] - t[0] >= 0.3 and t[2] - t[1] >= 0.6,
+                  "back-off doubles: %s" % [round(b - a, 2)
+                                            for a, b in zip(t, t[1:])], run)
+            check(run.stop(hard=False) == 0, "exit", run)
+    finally:
+        srv.close()
 
 
 TESTS = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
