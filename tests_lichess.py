@@ -1186,7 +1186,11 @@ def test_mm_lost_create_response_adopted():
         check(cancels and cancels[0]["time"] < posts[1]["time"] and
               srv.out_challenges["mm000001"]["status"] == "canceled",
               "orphan cancelled before the next challenge", run)
-        check("found our challenge mm000001" in run.text(), "adopted", run)
+        # Adopted either way, depending on whether the echoed challenge
+        # event arrives before or after the failed POST returns.
+        check("found our challenge mm000001" in run.text() or
+              "found it on the event stream (mm000001)" in run.text(),
+              "adopted", run)
         run.bot.request_stop()
         check(run.join() == 0, "exit", run)
         check(all(c["status"] != "created"
