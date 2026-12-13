@@ -1711,6 +1711,8 @@ MM_MIN_429_PAUSE = 60.0   # s at least after an HTTP 429; doubles on repeats
 MM_MAX_429_PAUSE = 3600.0  # cap of that doubling (Lichess: "increase the
                            # backoff duration on repeated 429s")
 MM_DAY = 86400.0           # Lichess counts challenges per user and day
+MM_STATE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                             "lichess_bot_mm_state.json")
 MM_MAX_SERVER_429_PAUSE = 86400.0   # cap on a Lichess `ratelimit.seconds`
 MM_FETCH_TIMEOUT = 15.0   # s for the whole /api/bot/online fetch
 MM_UNSURE_WAIT = 30.0     # s to wait for a gameStart for a challenge that
@@ -1879,6 +1881,10 @@ class Matchmaker:
         self.hits429 = 0          # consecutive HTTP 429s
         self.posted = []          # times of our challenge POSTs (last day)
         self.capped_day_logged = False
+        self.state_file = (self.args.mm_state_file or "").strip()
+        if self.state_file.lower() == "none":
+            self.state_file = ""
+        self.state_loaded = False
         self.capped_logged = False
         self.seen = {}            # challenge id -> event seen before pending
         self.block = {b.strip().lower() for b in
@@ -1935,6 +1941,49 @@ class Matchmaker:
         gap = min(MM_RETRY_GAP * 2 ** (self.fails - 1), MM_MAX_GAP)
         self.next_attempt = max(self.next_attempt,
                                 (now or time.time()) + max(gap, at_least))
+
+    # -- the day's challenge times, kept across restarts --
+    def _load_state(self):
+        """Restore the times of our challenges of the last 24 h from
+        --mm-state-file (only those of this account): Lichess's daily
+        count does not restart with us."""
+        self.state_loaded = True
+        if not self.state_file:
+            return
+        try:
+            with open(self.state_file, encoding="utf-8") as f:
+                st = json.load(f)
+        except FileNotFoundError:
+            return
+        except (OSError, ValueError) as e:
+            self.log("matchmaking: cannot read %s (%s): daily challenge "
+                     "count starts at 0", self.state_file, e)
+            return
+        if not isinstance(st, dict) or \
+                str(st.get("user", "")).lower() != self.bot.user_id:
+            return
+        now = time.time()
+        times = [float(t) for t in st.get("posted") or []
+                 if isinstance(t, (int, float)) and
+                 not isinstance(t, bool) and 0 <= now - t < MM_DAY]
+        self.posted = sorted(times + self.posted)
+        if times:
+            self.log("matchmaking: %d challenge(s) sent in the last 24h "
+                     "restored from %s", len(times), self.state_file)
+
+    def _save_state(self):
+        if not self.state_file:
+            return
+        now = time.time()
+        st = {"user": self.bot.user_id,
+              "posted": [t for t in self.posted if now - t < MM_DAY]}
+        tmp = self.state_file + ".tmp"
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(st, f)
+            os.replace(tmp, self.state_file)
+        except OSError as e:
+            self.log("matchmaking: cannot write %s: %s", self.state_file, e)
 
     def _day_reset_in(self, now, before=None):
         """Seconds until the oldest challenge we sent in the last day (and
@@ -2020,6 +2069,8 @@ class Matchmaker:
         with self.lock:
             if self.unsure or self.orphan:
                 return
+        if not self.state_loaded and bot.user_id:
+            self._load_state()
         if now - self.idle_since < self.args.mm_idle or \
                 now < self.next_attempt:
             return
@@ -2316,6 +2367,7 @@ class Matchmaker:
         base, inc = tc
         sent = time.time()
         self.posted.append(sent)
+        self._save_state()
         try:
             r = self.api.challenge(c["name"], base, inc, args.mm_rated,
                                    max_429=0)
@@ -3069,6 +3121,11 @@ def build_parser():
     g.add_argument("--mm-max-per-hour", type=int, default=20, metavar="N",
                    help="send at most N matchmaking challenges per hour "
                    "(default %(default)s)")
+    g.add_argument("--mm-state-file", default=MM_STATE_FILE, metavar="PATH",
+                   help="where the times of the last 24h's matchmaking "
+                   "challenges are kept, so --mm-max-per-day survives a "
+                   "restart (default: lichess_bot_mm_state.json next to "
+                   "this script; 'none' = memory only)")
     g.add_argument("--mm-max-per-day", type=int, default=180, metavar="N",
                    help="send at most N matchmaking challenges in any 24h "
                    "(default %(default)s; Lichess allows 200 a day and "

@@ -44,8 +44,12 @@ class Run:
         self.out = io.StringIO()
         self.bot = None
         self.code = None
+        # a fresh matchmaking state file per run, unless the test gives one
+        state = [] if "--mm-state-file" in args else [
+            "--mm-state-file", os.path.join(tempfile.mkdtemp(),
+                                            "mm_state.json")]
         argv = ["--server", srv.url, "--engine", engine_cmd(engine),
-                "--rate-limit-wait", "0.3"] + list(args)
+                "--rate-limit-wait", "0.3"] + state + list(args)
         env = {"LICHESS_API_TOKEN": token or srv.token}
         answers = list(inputs or [])
 
@@ -733,7 +737,8 @@ def test_help_mentions_flags():
                  "--mm-rating-range", "--mm-idle", "--mm-timeout",
                  "--mm-decline-cooldown", "--mm-avoid-repeat",
                  "--mm-allow-repeat", "--mm-block", "--mm-max-online",
-                 "--mm-max-per-hour", "--mm-max-per-day", "--book", "--book-max-ply",
+                 "--mm-max-per-hour", "--mm-max-per-day",
+                 "--mm-state-file", "--book", "--book-max-ply",
                  "--book-min-games", "--book-pick", "--book-speeds",
                  "--book-ratings", "--book-timeout", "--book-min-clock",
                  "--explorer-server"):
@@ -1222,6 +1227,52 @@ def test_mm_daily_cap():
                   "logged", run)
             check("[challenge mm000001; 1/2 today]" in run.text(),
                   "daily count on the challenge line", run)
+            check(run.stop(hard=False) == 0, "exit", run)
+    finally:
+        srv.close()
+
+
+def test_mm_daily_count_survives_restart():
+    """The day's challenge times are saved: after a restart the daily cap
+    still counts them; old times and another account's are ignored."""
+    path = os.path.join(tempfile.mkdtemp(), "state.json")
+    srv = _mm_srv()
+    try:
+        srv.online_bots = [srv.bot_user("N%d" % i, 1600) for i in range(6)]
+        srv.mm_outcomes = {"n%d" % i: ("decline", "later") for i in range(6)}
+        srv.answer_delay = 0.02
+        args = MM + ["--mm-max-per-day", "3", "--mm-state-file", path]
+        with mm_consts(MM_RETRY_GAP=0.1):
+            run = Run(srv, args)
+            run.wait(lambda: len(srv.challenge_posts()) >= 2,
+                     what="2 challenges")
+            check(run.stop(hard=False) == 0, "exit", run)
+            n = len(srv.challenge_posts())
+            with open(path) as f:
+                st = json.load(f)
+            check(st["user"] == srv.account["id"].lower() and
+                  len(st["posted"]) == n, "saved %s" % st)
+            # a time older than a day is dropped on load
+            st["posted"].insert(0, time.time() - lb.MM_DAY - 5)
+            with open(path, "w") as f:
+                json.dump(st, f)
+            run = Run(srv, args)
+            run.wait(lambda: "--mm-max-per-day" in run.text(),
+                     what="daily cap after restart")
+            time.sleep(0.3)
+            check(len(srv.challenge_posts()) == 3, "capped at 3 in all: %d"
+                  % len(srv.challenge_posts()), run)
+            check("%d challenge(s) sent in the last 24h restored from" % n
+                  in run.text(), "restore logged", run)
+            check(run.stop(hard=False) == 0, "exit", run)
+            with open(path, "w") as f:
+                json.dump({"user": "someone-else",
+                           "posted": [time.time()] * 5}, f)
+            n = len(srv.challenge_posts())
+            run = Run(srv, args)
+            run.wait(lambda: len(srv.challenge_posts()) > n,
+                     what="other account's times ignored")
+            check("restored" not in run.text(), "nothing restored", run)
             check(run.stop(hard=False) == 0, "exit", run)
     finally:
         srv.close()

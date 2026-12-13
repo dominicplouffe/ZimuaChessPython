@@ -683,8 +683,10 @@ How it works:
   Lichess allows 200 challenges a day (`challenge.create.user`,
   declined and ignored ones included) and answers more with HTTP 429.
   Each `challenged ...` log line shows the count, e.g. `[challenge
-  abc123; 37/180 today]`. The count is kept in memory: a restart
-  starts it again from 0.
+  abc123; 37/180 today]`. The times are saved to `--mm-state-file`
+  (default `lichess_bot_mm_state.json` next to the script; `none` =
+  memory only), so a restart keeps the day's count; only this
+  account's challenges of the last 24 h are restored.
 - **Opponent at its daily bot cap**: Lichess allows 100 bot-vs-bot
   games per bot and day (`bot.vsBot.day`). A bot that has played its
   100 refuses our challenge with HTTP 400 and the time until its reset;
@@ -745,6 +747,7 @@ How it works:
 | `--mm-max-online N` | 200 | how many online bots to fetch |
 | `--mm-max-per-hour N` | 20 | hard cap on matchmaking challenges per hour |
 | `--mm-max-per-day N` | 180 | hard cap on matchmaking challenges in any 24 h (Lichess allows 200) |
+| `--mm-state-file PATH` | `lichess_bot_mm_state.json` | keeps the day's challenge times across restarts (`none` = memory only) |
 
 Log lines: `matchmaking: challenged <name> (<rating>) <tc> casual|rated`
 (a `?` after the rating = provisional), `... accepted our challenge`,

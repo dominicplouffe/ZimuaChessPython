@@ -5,3 +5,4 @@ tournaments/
 data/
 analysis-cache.sqlite*
 .env
+lichess_bot_mm_state.json*
