@@ -179,12 +179,14 @@ class ApiError(Exception):
     """`retry_after` / `limit_key`: on an HTTP 429, the `ratelimit.seconds`
     and `ratelimit.key` Lichess sends in the body (None when absent)."""
 
-    def __init__(self, status, message, retry_after=None, limit_key=None):
+    def __init__(self, status, message, retry_after=None, limit_key=None,
+                 body=None):
         Exception.__init__(self, "HTTP %s: %s" % (status, message))
         self.status = status
         self.message = message
         self.retry_after = retry_after
         self.limit_key = limit_key
+        self.body = body      # raw response body (429 only, truncated)
 
 
 def parse_ratelimit(body):
@@ -215,9 +217,12 @@ def fmt_duration(secs):
 
 
 def fmt_ratelimit(e):
-    """' (Lichess: limit 'key' resets in 1h 2m 5s = 3725s)' or ''."""
+    """' (Lichess: limit 'key' resets in 1h 2m 5s = 3725s)', or, when the
+    429 carries no `ratelimit.seconds`, what Lichess did send."""
     if getattr(e, "retry_after", None) is None:
-        return ""
+        body = " ".join((getattr(e, "body", None) or "").split())
+        return " (Lichess sent no ratelimit.seconds; response: %s)" % (
+            body or "empty")
     return " (Lichess: limit%s resets in %s = %gs)" % (
         " '%s'" % e.limit_key if e.limit_key else "",
         fmt_duration(e.retry_after), e.retry_after)
@@ -287,13 +292,16 @@ class Lichess:
                     body = e.read().decode("utf-8", "replace")
                 except Exception:
                     body = ""
+                if e.code == 429:
+                    self._log_429(method, path, e, body)
                 if e.code == 429 and hits < max_429:
                     hits += 1
                     self.rate_limit_hits += 1
                     secs, key = parse_ratelimit(body)
                     self.log("rate limited (HTTP 429) on %s %s%s: waiting "
                              "%gs", method, path,
-                             fmt_ratelimit(ApiError(429, "", secs, key)),
+                             fmt_ratelimit(ApiError(429, "", secs, key,
+                                                    body[:300])),
                              self.rate_limit_wait)
                     if self.kill.wait(self.rate_limit_wait):
                         raise ApiError(429, "shutting down")
@@ -308,7 +316,22 @@ class Lichess:
                     pass
                 secs, key = parse_ratelimit(body) if e.code == 429 \
                     else (None, None)
-                raise ApiError(e.code, str(msg)[:200], secs, key)
+                raise ApiError(e.code, str(msg)[:200], secs, key,
+                               body[:300] if e.code == 429 else None)
+
+    def _log_429(self, method, path, e, body):
+        """Debug: the full HTTP 429 response (status, every header, body),
+        so what Lichess says about its limit is in the log."""
+        try:
+            hdrs = list(e.headers.items()) if e.headers else []
+        except Exception:
+            hdrs = []
+        lines = ["%s: %s" % (k, "<redacted>" if k.lower() == "set-cookie"
+                             else v) for k, v in hdrs]
+        self.log("429 debug: %s %s -> HTTP %s %s; headers: %s; body: %s",
+                 method, path, e.code, getattr(e, "reason", "") or "",
+                 " | ".join(lines) or "none",
+                 " ".join(body.split())[:1000] or "empty")
 
     def get_json(self, path, max_429=5):
         with self._open("GET", path, max_429=max_429) as r:

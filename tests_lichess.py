@@ -1139,6 +1139,8 @@ def test_mm_rate_limited_challenge_backs_off():
         t = [p["time"] for p in srv.challenge_posts()]
         check(len(t) == 2 and t[1] - t[0] >= 0.55, "backoff %s" % t, run)
         check("pausing matchmaking for 0.6s" in run.text(), "logged", run)
+        check("Lichess sent no ratelimit.seconds; response: "
+              '{"error": "Too many requests"}' in run.text(), "body", run)
     finally:
         srv.close()
 
@@ -1159,7 +1161,11 @@ def test_parse_ratelimit():
     e = lb.ApiError(429, "Too many requests", 3725.0, "challenge.bot.day")
     check(lb.fmt_ratelimit(e) == " (Lichess: limit 'challenge.bot.day' "
           "resets in 1h 2m 5s = 3725s)", lb.fmt_ratelimit(e))
-    check(lb.fmt_ratelimit(lb.ApiError(429, "x")) == "", "absent")
+    e = lb.ApiError(429, "x", body='{"error":\n "Too many requests"}')
+    check(lb.fmt_ratelimit(e) == " (Lichess sent no ratelimit.seconds; "
+          'response: {"error": "Too many requests"})', lb.fmt_ratelimit(e))
+    check(lb.fmt_ratelimit(lb.ApiError(429, "x")).endswith("response: "
+          "empty)"), "no body")
 
 
 def test_mm_429_honours_ratelimit_seconds():

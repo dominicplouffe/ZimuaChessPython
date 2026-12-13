@@ -698,8 +698,10 @@ How it works:
   cap), matchmaking waits exactly that long (at least 60 s, at most 24 h)
   and logs it, e.g. `rate limited (HTTP 429) challenging X (Lichess:
   limit 'challenge.bot.day' resets in 5h 12m 3s = 18723s): pausing
-  matchmaking for 18723s (5h 12m 3s)`. Without that value it waits at
-  least 60 s, doubling on repeated 429s up to 15 minutes. Fetching the online bots must finish
+  matchmaking for 18723s (5h 12m 3s)`. Without that value the log shows
+  what Lichess sent instead (`Lichess sent no ratelimit.seconds;
+  response: ...`) and it waits at least 60 s, doubling on repeated 429s
+  up to 15 minutes. Fetching the online bots must finish
   within 15 s. HTTP 401/403 — typically a token without `challenge:write` —
   is explained once and disables matchmaking; incoming challenges are
   still accepted.
