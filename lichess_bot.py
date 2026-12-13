@@ -2373,6 +2373,12 @@ class Matchmaker:
                                    max_429=0)
         except ApiError as e:
             if e.status == 429:
+                if e.retry_after is None:
+                    # refused by Lichess's limiter itself, which does not
+                    # charge a refused request: not part of the day's count
+                    if sent in self.posted:
+                        self.posted.remove(sent)
+                    self._save_state()
                 pause = self._pause_429(e.retry_after, daily=True,
                                         before=sent)
                 self.log("matchmaking: rate limited (HTTP 429) challenging "
@@ -2380,7 +2386,7 @@ class Matchmaker:
                          c["name"], fmt_ratelimit(e), pause,
                          fmt_duration(pause),
                          "" if e.retry_after is not None else
-                         "; %d challenge(s) sent in the last 24h by this run"
+                         "; %d challenge(s) counted in the last 24h"
                          % len([t for t in self.posted
                                 if sent - t < MM_DAY]))
             elif e.status in (401, 403):

@@ -1144,6 +1144,8 @@ def test_mm_rate_limited_challenge_backs_off():
         t = [p["time"] for p in srv.challenge_posts()]
         check(len(t) == 2 and t[1] - t[0] >= 0.55, "backoff %s" % t, run)
         check("pausing matchmaking for 0.6s" in run.text(), "logged", run)
+        check("; 0 challenge(s) counted in the last 24h" in run.text(),
+              "a refused challenge is not counted", run)
         check("Lichess sent no ratelimit.seconds; response: "
               '{"error": "Too many requests"}' in run.text(), "body", run)
     finally:

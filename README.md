@@ -713,7 +713,9 @@ How it works:
   matchmaking for 18723s (5h 12m 3s)`. Without that value the log shows
   what Lichess sent instead (`Lichess sent no ratelimit.seconds;
   response: ...`) and it waits at least 60 s, doubling on repeated 429s
-  up to an hour. A challenge refused that way is the 200/day count:
+  up to an hour. Lichess does not count a challenge refused that way
+  (its limiter charges accepted requests only), so neither does the
+  bot. It is the 200/day count:
   matchmaking then also waits until the oldest challenge this run sent
   in the last 24 h is a day old, when Lichess's count frees up. Every
   429 also logs a `429 debug:` line with the full response (status,
