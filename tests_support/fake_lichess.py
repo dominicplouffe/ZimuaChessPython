@@ -117,6 +117,8 @@ class FakeLichess:
         self.games = {}
         self.challenge_games = {}   # challenge id -> FakeGame started on accept
         self.rate_limit = {}        # path -> number of 429s still to return
+        self.rate_limit_info = {}   # path -> {"key":.., "seconds":..} sent
+                                    # as "ratelimit" in those 429 bodies
         self.start_delay = 0.05     # accept -> gameStart delay (s)
         self.online_bots = []       # /api/bot/online
         self.mm_outcomes = {}       # username.lower() -> scripted answer
@@ -328,7 +330,10 @@ class FakeLichess:
             self.errors.append("bad auth on %s" % path)
             return self._send(h, 401, {"error": "No such token"})
         if left:
-            return self._send(h, 429, {"error": "Too many requests"})
+            body = {"error": "Too many requests"}
+            if path in self.rate_limit_info:
+                body["ratelimit"] = self.rate_limit_info[path]
+            return self._send(h, 429, body)
         parts = path.strip("/").split("/")
         try:
             return self._route(h, method, parts, form, rec)

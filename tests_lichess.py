@@ -1143,6 +1143,62 @@ def test_mm_rate_limited_challenge_backs_off():
         srv.close()
 
 
+def test_parse_ratelimit():
+    pr = lb.parse_ratelimit
+    check(pr('{"error":"x","ratelimit":{"key":"challenge.bot.day",'
+             '"seconds":3725}}') == (3725.0, "challenge.bot.day"), "full")
+    check(pr('{"ratelimit":{"seconds":1.5}}') == (1.5, None), "no key")
+    for bad in ('', 'nope', '[]', '{"error":"x"}', '{"ratelimit":5}',
+                '{"ratelimit":{"seconds":"10"}}',
+                '{"ratelimit":{"seconds":-1}}',
+                '{"ratelimit":{"seconds":true}}'):
+        check(pr(bad)[0] is None, "ignored %r" % bad)
+    check(lb.fmt_duration(3725) == "1h 2m 5s", "h m s")
+    check(lb.fmt_duration(0) == "0s" and lb.fmt_duration(120) == "2m",
+          "short")
+    e = lb.ApiError(429, "Too many requests", 3725.0, "challenge.bot.day")
+    check(lb.fmt_ratelimit(e) == " (Lichess: limit 'challenge.bot.day' "
+          "resets in 1h 2m 5s = 3725s)", lb.fmt_ratelimit(e))
+    check(lb.fmt_ratelimit(lb.ApiError(429, "x")) == "", "absent")
+
+
+def test_mm_429_honours_ratelimit_seconds():
+    """The pause is Lichess's `ratelimit.seconds`, not our own back-off,
+    and both the value and the pause are printed."""
+    srv = _mm_srv()
+    try:
+        srv.online_bots = [srv.bot_user("Partner", 1600)]
+        srv.mm_outcomes = {"partner": ("accept", {"end_ply": 4})}
+        srv.rate_limit["/api/challenge/Partner"] = 1
+        srv.rate_limit_info["/api/challenge/Partner"] = {
+            "key": "challenge.bot.day", "seconds": 1.2}
+        run = Run(srv, MM + ["--max-total-games", "1",
+                             "--rate-limit-wait", "0.1"])
+        check(run.join() == 0, "exit", run)
+        t = [p["time"] for p in srv.challenge_posts()]
+        check(len(t) == 2 and t[1] - t[0] >= 1.15,
+              "waited ratelimit.seconds %s" % t, run)
+        check("limit 'challenge.bot.day' resets in 1s = 1.2s" in run.text(),
+              "printed ratelimit", run)
+        check("pausing matchmaking for 1.2s" in run.text(), "pause", run)
+    finally:
+        srv.close()
+
+
+def test_mm_429_ratelimit_bounds():
+    class A:
+        rate_limit_wait = 60.0
+    mm = lb.Matchmaker.__new__(lb.Matchmaker)
+    mm.args, mm.hits429, mm.next_attempt = A(), 0, 0.0
+    with mm_consts(MM_MIN_429_PAUSE=60.0, MM_MAX_429_PAUSE=900.0):
+        check(mm._pause_429(5) == 60.0, "floor")
+        check(mm._pause_429(4000) == 4000.0, "beyond our own 15 min cap")
+        check(mm._pause_429(10 ** 7) == lb.MM_MAX_SERVER_429_PAUSE, "cap")
+        mm.hits429 = 0
+        check(mm._pause_429() == 60.0 and mm._pause_429() == 120.0,
+              "no ratelimit: doubling back-off as before")
+
+
 def test_mm_stop_while_accepted_plays_game():
     # the opponent accepts, the gameStart is late (event-stream latency) and
     # a graceful stop comes in between: the cancel fails, the bot must wait

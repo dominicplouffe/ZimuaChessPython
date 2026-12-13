@@ -692,9 +692,14 @@ How it works:
   the opponent. `--mm-idle` below 10 s and `--mm-timeout` below 15 s are
   raised to those minimums (with a log line).
 - **Rate limits / errors**: an HTTP 429 (on a challenge, its cancel or
-  the online-bot list) pauses matchmaking for at least 60 s, doubling on
-  repeated 429s up to 15 minutes (on its own thread: games and the event
-  stream are never blocked). Fetching the online bots must finish
+  the online-bot list) pauses matchmaking (on its own thread: games and
+  the event stream are never blocked). When Lichess says when the limit
+  resets (`ratelimit.seconds` in the 429 body, e.g. a daily challenge
+  cap), matchmaking waits exactly that long (at least 60 s, at most 24 h)
+  and logs it, e.g. `rate limited (HTTP 429) challenging X (Lichess:
+  limit 'challenge.bot.day' resets in 5h 12m 3s = 18723s): pausing
+  matchmaking for 18723s (5h 12m 3s)`. Without that value it waits at
+  least 60 s, doubling on repeated 429s up to 15 minutes. Fetching the online bots must finish
   within 15 s. HTTP 401/403 — typically a token without `challenge:write` —
   is explained once and disables matchmaking; incoming challenges are
   still accepted.

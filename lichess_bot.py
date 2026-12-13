@@ -176,10 +176,51 @@ class Log:
 # ---------------------------------------------------------------------------
 
 class ApiError(Exception):
-    def __init__(self, status, message):
+    """`retry_after` / `limit_key`: on an HTTP 429, the `ratelimit.seconds`
+    and `ratelimit.key` Lichess sends in the body (None when absent)."""
+
+    def __init__(self, status, message, retry_after=None, limit_key=None):
         Exception.__init__(self, "HTTP %s: %s" % (status, message))
         self.status = status
         self.message = message
+        self.retry_after = retry_after
+        self.limit_key = limit_key
+
+
+def parse_ratelimit(body):
+    """-> (seconds, key) from a 429 body {"ratelimit": {"key": ..,
+    "seconds": ..}}; (None, None) when it has no usable value."""
+    try:
+        rl = json.loads(body).get("ratelimit")
+    except (ValueError, AttributeError):
+        return None, None
+    if not isinstance(rl, dict):
+        return None, None
+    secs, key = rl.get("seconds"), rl.get("key")
+    if isinstance(secs, bool) or not isinstance(secs, (int, float)) or \
+            secs != secs or secs < 0:
+        secs = None
+    key = str(key)[:60] if key is not None else None
+    return (float(secs) if secs is not None else None), key
+
+
+def fmt_duration(secs):
+    """3725 -> '1h 2m 5s' (whole seconds; '0s' for 0)."""
+    secs = int(round(secs))
+    h, rem = divmod(secs, 3600)
+    m, s = divmod(rem, 60)
+    parts = [("%dh" % h) if h else "", ("%dm" % m) if m else "",
+             ("%ds" % s) if s or not (h or m) else ""]
+    return " ".join(p for p in parts if p)
+
+
+def fmt_ratelimit(e):
+    """' (Lichess: limit 'key' resets in 1h 2m 5s = 3725s)' or ''."""
+    if getattr(e, "retry_after", None) is None:
+        return ""
+    return " (Lichess: limit%s resets in %s = %gs)" % (
+        " '%s'" % e.limit_key if e.limit_key else "",
+        fmt_duration(e.retry_after), e.retry_after)
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -249,8 +290,11 @@ class Lichess:
                 if e.code == 429 and hits < max_429:
                     hits += 1
                     self.rate_limit_hits += 1
-                    self.log("rate limited (HTTP 429) on %s %s: waiting %gs",
-                             method, path, self.rate_limit_wait)
+                    secs, key = parse_ratelimit(body)
+                    self.log("rate limited (HTTP 429) on %s %s%s: waiting "
+                             "%gs", method, path,
+                             fmt_ratelimit(ApiError(429, "", secs, key)),
+                             self.rate_limit_wait)
                     if self.kill.wait(self.rate_limit_wait):
                         raise ApiError(429, "shutting down")
                     continue
@@ -262,7 +306,9 @@ class Lichess:
                     msg = j.get("error") or j.get("message") or msg
                 except (ValueError, AttributeError):
                     pass
-                raise ApiError(e.code, str(msg)[:200])
+                secs, key = parse_ratelimit(body) if e.code == 429 \
+                    else (None, None)
+                raise ApiError(e.code, str(msg)[:200], secs, key)
 
     def get_json(self, path, max_429=5):
         with self._open("GET", path, max_429=max_429) as r:
@@ -1641,6 +1687,7 @@ MM_MIN_IDLE = 10.0        # floor for --mm-idle (s)
 MM_MIN_TIMEOUT = 15.0     # floor for --mm-timeout (s)
 MM_MIN_429_PAUSE = 60.0   # s at least after an HTTP 429; doubles on repeats
 MM_MAX_429_PAUSE = 900.0
+MM_MAX_SERVER_429_PAUSE = 86400.0   # cap on a Lichess `ratelimit.seconds`
 MM_FETCH_TIMEOUT = 15.0   # s for the whole /api/bot/online fetch
 MM_UNSURE_WAIT = 30.0     # s to wait for a gameStart for a challenge that
 #                           may have been accepted (cancel failed / creation
@@ -1864,10 +1911,18 @@ class Matchmaker:
         self.next_attempt = max(self.next_attempt,
                                 (now or time.time()) + max(gap, at_least))
 
-    def _pause_429(self):
+    def _pause_429(self, retry_after=None):
+        """Pause matchmaking after a 429.  When Lichess says when the limit
+        resets (`ratelimit.seconds`), wait exactly that (at least
+        MM_MIN_429_PAUSE, at most MM_MAX_SERVER_429_PAUSE); otherwise back
+        off 60 s, doubling on repeats up to MM_MAX_429_PAUSE."""
         self.hits429 += 1
-        pause = min(max(self.args.rate_limit_wait, MM_MIN_429_PAUSE) *
-                    2 ** (self.hits429 - 1), MM_MAX_429_PAUSE)
+        if retry_after is not None:
+            pause = min(max(retry_after, MM_MIN_429_PAUSE),
+                        MM_MAX_SERVER_429_PAUSE)
+        else:
+            pause = min(max(self.args.rate_limit_wait, MM_MIN_429_PAUSE) *
+                        2 ** (self.hits429 - 1), MM_MAX_429_PAUSE)
         self.next_attempt = max(self.next_attempt, time.time() + pause)
         return pause
 
@@ -1949,7 +2004,10 @@ class Matchmaker:
             return "cancelled", None
         except ApiError as e:
             if e.status == 429:
-                self._pause_429()
+                pause = self._pause_429(e.retry_after)
+                self.log("matchmaking: rate limited (HTTP 429) cancelling "
+                         "%s%s: pausing matchmaking for %s", cid,
+                         fmt_ratelimit(e), fmt_duration(pause))
                 return "retry", e
             if e.status in (400, 404):
                 return "gone", e
@@ -2147,9 +2205,9 @@ class Matchmaker:
                                           timeout=MM_FETCH_TIMEOUT)
         except ApiError as e:
             if e.status == 429:
-                wait = max(wait, self._pause_429())
-            self.log("matchmaking: cannot fetch online bots: %s; next try "
-                     "in %gs", e, wait)
+                wait = max(wait, self._pause_429(e.retry_after))
+            self.log("matchmaking: cannot fetch online bots: %s%s; next try "
+                     "in %gs", e, fmt_ratelimit(e), wait)
             self.next_attempt = max(self.next_attempt, time.time() + wait)
             return
         except NET_ERRORS as e:
@@ -2210,9 +2268,10 @@ class Matchmaker:
                                    max_429=0)
         except ApiError as e:
             if e.status == 429:
-                pause = self._pause_429()
+                pause = self._pause_429(e.retry_after)
                 self.log("matchmaking: rate limited (HTTP 429) challenging "
-                         "%s: pausing matchmaking for %gs", c["name"], pause)
+                         "%s%s: pausing matchmaking for %gs (%s)", c["name"],
+                         fmt_ratelimit(e), pause, fmt_duration(pause))
             elif e.status in (401, 403):
                 self.disabled = True
                 self.log("matchmaking: Lichess refused to create a challenge "
