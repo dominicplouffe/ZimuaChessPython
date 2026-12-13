@@ -15,6 +15,9 @@ Usage:
     .venv/bin/python puzzles.py lichess_db_puzzle.csv.zst --sample 2000
     .venv/bin/python puzzles.py puzzles.csv --themes mateIn2,fork --movetime 500
     .venv/bin/python puzzles.py failed.csv --all          # re-test a file
+    .venv/bin/python puzzles.py puzzles.csv --web --results data/run.json
+                         # live viewer at http://127.0.0.1:8090, then browse
+    .venv/bin/python puzzles.py --view data/run.json      # browse a past run
 
 A puzzle row: PuzzleId,FEN,Moves,Rating,RatingDeviation,Popularity,NbPlays,
 Themes,GameUrl,OpeningTags. FEN is the position BEFORE the opponent's move;
@@ -39,6 +42,9 @@ import sys
 import threading
 import time
 import queue
+import json
+import re
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 try:
     import chess
@@ -187,7 +193,7 @@ class Engine:
         self.proc.stdin.write(cmd + "\n")
         self.proc.stdin.flush()
 
-    def read_until(self, token, timeout=60):
+    def read_until(self, token, timeout=60, on_line=None):
         lines = []
         deadline = time.time() + timeout
         while time.time() < deadline:
@@ -196,11 +202,15 @@ class Engine:
                 raise RuntimeError("engine closed its output")
             line = line.strip()
             lines.append(line)
+            if on_line is not None:
+                on_line(line)
             if line.startswith(token):
                 return lines
         raise RuntimeError("timeout waiting for " + token)
 
-    def bestmove(self, fen, moves):
+    def bestmove(self, fen, moves, on_info=None):
+        """Returns (move, info) where info is the last search report:
+        {depth, score_cp | score_mate, nodes, time, pv: [uci, ...]}."""
         pos = "position fen " + fen
         if moves:
             pos += " moves " + " ".join(moves)
@@ -208,8 +218,18 @@ class Engine:
         kind, value = self.limit
         self.send("go %s %d" % (kind, value))
         timeout = (value / 1000.0 + 30) if kind == "movetime" else 600
-        lines = self.read_until("bestmove", timeout=timeout)
-        return lines[-1].split()[1]
+        info = {}
+
+        def on_line(line):
+            if line.startswith("info ") and " pv " in line:
+                parsed = parse_info(line)
+                if parsed:
+                    info.clear()
+                    info.update(parsed)
+                    if on_info is not None:
+                        on_info(dict(parsed))
+        lines = self.read_until("bestmove", timeout=timeout, on_line=on_line)
+        return lines[-1].split()[1], dict(info)
 
     def new_game(self):
         self.send("ucinewgame")
@@ -225,12 +245,50 @@ class Engine:
                 self.proc.kill()
 
 
+def parse_info(line):
+    t = line.split()
+    out = {}
+    try:
+        for key in ("depth", "nodes", "time"):
+            if key in t:
+                out[key] = int(t[t.index(key) + 1])
+        if "score" in t:
+            i = t.index("score")
+            if t[i + 1] == "cp":
+                out["score_cp"] = int(t[i + 2])
+            elif t[i + 1] == "mate":
+                out["score_mate"] = int(t[i + 2])
+        if "pv" in t:
+            out["pv"] = t[t.index("pv") + 1:][:12]
+    except (ValueError, IndexError):
+        return None
+    return out
+
+
+def pv_san(board, pv):
+    """UCI line -> SAN list from `board` (stops at the first illegal move)."""
+    b = board.copy(stack=False)
+    out = []
+    for u in pv or []:
+        try:
+            m = chess.Move.from_uci(u)
+        except ValueError:
+            break
+        if m not in b.legal_moves:
+            break
+        out.append(b.san(m))
+        b.push(m)
+    return out
+
+
 # ---------------------------------------------------------------------------
 # Solving
 
-def solve(engine, puzzle):
+def solve(engine, puzzle, steps=None, live=None):
     """Play the puzzle. Returns (solved, ply_of_failure, engine_move,
-    expected_move)."""
+    expected_move). If `steps` is a list, one dict per engine move is
+    appended: fen, expected, played, search info and its line in SAN.
+    `live(fen, lastmove, info)` is called as the engine thinks."""
     board = chess.Board(puzzle["FEN"])
     moves = puzzle["Moves"].split()
     played = []
@@ -240,7 +298,23 @@ def solve(engine, puzzle):
             board.push_uci(mv)
             played.append(mv)
             continue
-        got = engine.bestmove(puzzle["FEN"], played)
+        fen = board.fen()
+        on_info = None
+        if live is not None:
+            live(fen, played[-1], {})
+            on_info = lambda inf, _f=fen, _l=played[-1]: live(_f, _l, inf)
+        got, info = engine.bestmove(puzzle["FEN"], played, on_info)
+        if steps is not None:
+            step = {"fen": fen, "expected": mv, "played": got,
+                    "expected_san": pv_san(board, [mv])[:1],
+                    "played_san": pv_san(board, [got])[:1],
+                    "pv": info.get("pv", []),
+                    "pv_san": pv_san(board, info.get("pv", [])),
+                    "depth": info.get("depth"), "nodes": info.get("nodes"),
+                    "time": info.get("time"),
+                    "score_cp": info.get("score_cp"),
+                    "score_mate": info.get("score_mate")}
+            steps.append(step)
         try:
             gmove = chess.Move.from_uci(got)
         except ValueError:
@@ -250,6 +324,8 @@ def solve(engine, puzzle):
         if got != mv:
             board.push(gmove)
             if board.is_checkmate():  # any mate is accepted, as on Lichess
+                if steps is not None:
+                    steps[-1]["alt_mate"] = True
                 return True, None, got, mv
             return False, i, got, mv
         board.push(gmove)
@@ -257,7 +333,99 @@ def solve(engine, puzzle):
     return True, None, None, None
 
 
-def run_all(puzzles, args, options):
+class Live:
+    """What the viewer shows: per-worker boards and finished results."""
+
+    def __init__(self, puzzles, args):
+        self.lock = threading.Lock()
+        self.puzzles = puzzles
+        self.args = args
+        self.workers = {}
+        self.records = [None] * len(puzzles)
+        self.running = True
+        self.engine = None
+        self.limit = None
+        self.started = time.time()
+
+    def worker(self, wid, **state):
+        with self.lock:
+            self.workers.setdefault(wid, {}).update(state)
+
+    def finish(self, idx, record):
+        with self.lock:
+            self.records[idx] = record
+
+    def snapshot(self):
+        with self.lock:
+            recs = [r for r in self.records if r is not None]
+            return {
+                "running": self.running, "engine": self.engine,
+                "limit": self.limit, "total": len(self.puzzles),
+                "done": len(recs),
+                "solved": sum(1 for r in recs if r["solved"]),
+                "elapsed": round(time.time() - self.started, 1),
+                "workers": [dict(v, id=k) for k, v in
+                            sorted(self.workers.items())],
+                "summary": summarize(recs, self.args.band,
+                                     self.args.min_theme)}
+
+    def results(self):
+        with self.lock:
+            return [summary_row(i, r) for i, r in enumerate(self.records)
+                    if r is not None]
+
+    def detail(self, idx):
+        with self.lock:
+            if 0 <= idx < len(self.records):
+                return self.records[idx]
+        return None
+
+
+def make_record(p, res, steps):
+    solved, fail_ply, got, exp = res
+    return {"id": p["PuzzleId"], "rating": p["Rating"],
+            "themes": p["ThemeList"], "fen": p["FEN"],
+            "moves": p["Moves"].split(), "solved": bool(solved),
+            "fail_ply": fail_ply, "played": got, "expected": exp,
+            "url": "https://lichess.org/training/%s" % p["PuzzleId"],
+            "game_url": p.get("GameUrl", ""), "steps": steps}
+
+
+def summary_row(idx, r):
+    last = r["steps"][-1] if r["steps"] else {}
+    return {"idx": idx, "id": r["id"], "rating": r["rating"],
+            "themes": r["themes"], "solved": r["solved"],
+            "fail_move": None if r["fail_ply"] is None
+            else (r["fail_ply"] + 1) // 2,
+            "played_san": (last.get("played_san") or [r["played"]])[0]
+            if not r["solved"] else None,
+            "expected_san": (last.get("expected_san") or [r["expected"]])[0]
+            if not r["solved"] else None,
+            "depth": last.get("depth")}
+
+
+def summarize(recs, band, min_theme):
+    bands, themes = {}, {}
+    for r in recs:
+        b = r["rating"] // band * band
+        t = bands.setdefault(b, [0, 0])
+        t[0] += 1
+        t[1] += r["solved"]
+        for th in r["themes"]:
+            t = themes.setdefault(th, [0, 0])
+            t[0] += 1
+            t[1] += r["solved"]
+    est, lo, hi = fit_rating([(r["rating"], r["solved"]) for r in recs])
+    return {"bands": [[b, n, k] for b, (n, k) in sorted(bands.items())],
+            "band": band,
+            "themes": sorted([[th, n, k] for th, (n, k) in themes.items()
+                              if n >= min_theme],
+                             key=lambda x: x[2] / x[1]),
+            "rating": None if est is None else [round(est), round(lo),
+                                                round(hi)]}
+
+
+def run_all(puzzles, args, options, live=None):
     limit = (("depth", args.depth) if args.depth else
              ("nodes", args.nodes) if args.nodes else
              ("movetime", args.movetime))
@@ -271,22 +439,44 @@ def run_all(puzzles, args, options):
     t0 = time.time()
     errors = []
 
-    def worker():
+    def worker(wid):
         eng = Engine(args.engine, options, limit)
         try:
+            if live is not None:
+                live.worker(wid, status="warming up", puzzle=None)
             eng.start()
             name[0] = eng.name
+            if live is not None:
+                live.engine = eng.name
+                live.limit = list(limit)
             while True:
                 try:
                     i, p = jobs.get_nowait()
                 except queue.Empty:
+                    if live is not None:
+                        live.worker(wid, status="idle", puzzle=None)
                     return
+                steps = [] if live is not None else None
+                cb = None
+                if live is not None:
+                    live.worker(wid, status="solving", idx=i,
+                                puzzle={"id": p["PuzzleId"],
+                                        "rating": p["Rating"],
+                                        "themes": p["ThemeList"]},
+                                fen=p["FEN"], lastmove=None, info={})
+                    cb = lambda fen, lm, inf, _w=wid: live.worker(
+                        _w, fen=fen, lastmove=lm, info=inf)
                 try:
-                    results[i] = solve(eng, p)
+                    results[i] = solve(eng, p, steps, cb)
+                    if live is not None:
+                        live.finish(i, make_record(p, results[i], steps))
                 except RuntimeError as exc:
                     # restart a crashed/hung engine and count the puzzle
                     # as failed rather than losing the run
                     results[i] = (False, -1, "error", str(exc))
+                    if live is not None:
+                        live.finish(i, make_record(p, results[i],
+                                                   steps or []))
                     eng.quit()
                     eng = Engine(args.engine, options, limit)
                     eng.start()
@@ -304,8 +494,8 @@ def run_all(puzzles, args, options):
         finally:
             eng.quit()
 
-    threads = [threading.Thread(target=worker, daemon=True)
-               for _ in range(max(1, args.workers))]
+    threads = [threading.Thread(target=worker, args=(w,), daemon=True)
+               for w in range(max(1, args.workers))]
     for t in threads:
         t.start()
     try:
@@ -426,14 +616,102 @@ def report(puzzles, results, engine_name, limit, args):
 
 
 # ---------------------------------------------------------------------------
+# Web viewer (web/puzzles.html)
+
+def make_handler(live):
+    page = os.path.join(HERE, "web", "puzzles.html")
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def _send(self, body, ctype, cache=False):
+            if isinstance(body, str):
+                body = body.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control",
+                             "public, max-age=86400" if cache else "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _json(self, obj):
+            self._send(json.dumps(obj), "application/json")
+
+        def do_GET(self):
+            path = self.path.split("?")[0]
+            if path in ("/", "/index.html"):
+                with open(page, "rb") as f:
+                    return self._send(f.read(), "text/html; charset=utf-8")
+            if path == "/api/state":
+                return self._json(live.snapshot())
+            if path == "/api/results":
+                return self._json(live.results())
+            m = re.match(r"^/api/puzzle/(\d+)$", path)
+            if m:
+                rec = live.detail(int(m.group(1)))
+                if rec is not None:
+                    return self._json(rec)
+            m = re.match(r"^/piece/([wb][PNBRQK])\.svg$", path)
+            if m:
+                from tournament import piece_svg
+                return self._send(piece_svg(m.group(1)), "image/svg+xml",
+                                  cache=True)
+            self.send_response(404)
+            self.end_headers()
+    return Handler
+
+
+def serve(live, host, port):
+    server = ThreadingHTTPServer((host, port), make_handler(live))
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    print("viewer at  http://%s:%d" % (host, port), file=sys.stderr,
+          flush=True)
+    return server
+
+
+def save_results(path, live):
+    data = {"engine": live.engine, "limit": live.limit,
+            "band": live.args.band, "min_theme": live.args.min_theme,
+            "records": [r for r in live.records if r is not None]}
+    with open(path, "w") as f:
+        json.dump(data, f)
+
+
+def load_results(path, args):
+    with open(path) as f:
+        data = json.load(f)
+    recs = data.get("records", [])
+    args.band = data.get("band", args.band)
+    args.min_theme = data.get("min_theme", args.min_theme)
+    live = Live([None] * len(recs), args)
+    live.records = recs
+    live.running = False
+    live.engine = data.get("engine")
+    live.limit = data.get("limit")
+    return live
+
+
+def wait_forever(msg):
+    print(msg, file=sys.stderr, flush=True)
+    try:
+        while True:
+            time.sleep(3600)
+    except KeyboardInterrupt:
+        pass
+
+
+# ---------------------------------------------------------------------------
 
 def main(argv=None):
     ap = argparse.ArgumentParser(
         description=__doc__.split("\n\n")[0],
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=__doc__.split("\n\n", 1)[1])
-    ap.add_argument("file", help="lichess_db_puzzle.csv(.zst) or a CSV of "
-                    "puzzles in the same format")
+    ap.add_argument("file", nargs="?", help="lichess_db_puzzle.csv(.zst) "
+                    "or a CSV of puzzles in the same format")
     ap.add_argument("--engine", default="./ziuma.sh",
                     help="engine command (default ./ziuma.sh: main.py "
                          "under PyPy); e.g. ./versions/zimua-1.11.sh")
@@ -466,11 +744,31 @@ def main(argv=None):
     ap.add_argument("--failed", default=None,
                     help="write the failed puzzles as CSV (re-test later "
                          "with --all)")
+    ap.add_argument("--web", action="store_true",
+                    help="live viewer in the browser while solving (then "
+                         "keeps serving the results until Ctrl+C)")
+    ap.add_argument("--host", default="127.0.0.1",
+                    help="viewer address (default localhost only; e.g. "
+                         "your LAN IP or 0.0.0.0 — no authentication)")
+    ap.add_argument("--port", type=int, default=8090)
+    ap.add_argument("--results", default=None,
+                    help="save every puzzle's moves and search info as "
+                         "JSON (browse later with --view)")
+    ap.add_argument("--view", default=None, metavar="RESULTS.json",
+                    help="only browse a saved --results file")
     ap.add_argument("--min-theme", type=int, default=10,
                     help="list themes with at least this many puzzles")
     ap.add_argument("--top", type=int, default=30,
                     help="failed puzzles listed in the report")
     args = ap.parse_args(argv)
+    if args.view:
+        live = load_results(args.view, args)
+        serve(live, args.host, args.port)
+        wait_forever("browsing %d puzzles from %s (Ctrl+C to quit)"
+                     % (len(live.records), args.view))
+        return
+    if not args.file:
+        ap.error("give a puzzle file (or --view RESULTS.json)")
 
     options = []
     for o in args.option:
@@ -493,7 +791,16 @@ def main(argv=None):
     print("solving %d puzzles with %d worker(s) ..." % (
         len(puzzles), args.workers), file=sys.stderr, flush=True)
 
-    results, name, limit = run_all(puzzles, args, options)
+    live = None
+    if args.web or args.results:
+        live = Live(puzzles, args)
+    if args.web:
+        serve(live, args.host, args.port)
+    results, name, limit = run_all(puzzles, args, options, live)
+    if live is not None:
+        live.running = False
+        live.engine = name
+        live.limit = list(limit)
     text, ok, n = report(puzzles, results, name, limit, args)
     print(text.split("\n## By rating band")[0])
     if args.report:
@@ -509,6 +816,13 @@ def main(argv=None):
                     w.writerow([p.get(k, "") if k != "Rating" else p["Rating"]
                                 for k in FIELDS])
         print("failed puzzles: %s" % args.failed)
+    if args.results and live is not None:
+        save_results(args.results, live)
+        print("results: %s (browse with: puzzles.py --view %s)"
+              % (args.results, args.results))
+    if args.web:
+        wait_forever("done; the viewer keeps serving the results "
+                     "(Ctrl+C to quit)")
 
 
 if __name__ == "__main__":

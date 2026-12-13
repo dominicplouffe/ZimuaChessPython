@@ -933,6 +933,22 @@ depends on the time per move. A puzzle counts as solved when every
 engine move matches the solution, or the engine delivers mate (as on
 Lichess). `--failed` writes the misses in the same CSV format; re-test
 them after a change with `puzzles.py data/puzzles-failed.csv --all`.
+**Viewer.** Add `--web` to watch it in the browser at
+http://127.0.0.1:8090 (`--host`/`--port` as for tournaments): one board
+per worker with the engine's current line as arrows, plus success by
+rating and the weakest themes so far. Add `--results data/run.json` to
+save every puzzle's moves and search info; afterwards (or for any past
+run) `puzzles.py --view data/run.json` opens the results browser: filter
+by failed/solved, theme and rating, click a puzzle and step through it —
+the solution is drawn in green, Zimua's move in red, Zimua's line in
+blue, with its depth, score and line in standard notation.
+
+```sh
+.venv/bin/python puzzles.py data/lichess_db_puzzle.csv.zst --sample 2000 \
+    --web --results data/puzzles-run.json
+.venv/bin/python puzzles.py --view data/puzzles-run.json
+```
+
 Reading `.zst` needs Python 3.14+ or `pip install zstandard`; otherwise
 unpack it with `zstd -d`. Don't run it alongside matches or tournaments
 (it uses several cores).
