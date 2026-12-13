@@ -678,8 +678,18 @@ How it works:
   nothing about the next. After a timeout or an error the wait is 15 s
   and doubles with every further one in a row (30 s, 60 s, ... up to 10
   minutes), resetting when a challenge is accepted. At most
-  `--mm-max-per-hour` challenges (default 20) are sent per hour, whatever
-  happens.
+  `--mm-max-per-hour` challenges (default 20) are sent per hour and at
+  most `--mm-max-per-day` (default 180) in any 24 h, whatever happens:
+  Lichess allows 200 challenges a day (`challenge.create.user`,
+  declined and ignored ones included) and answers more with HTTP 429.
+  Each `challenged ...` log line shows the count, e.g. `[challenge
+  abc123; 37/180 today]`. The count is kept in memory: a restart
+  starts it again from 0.
+- **Opponent at its daily bot cap**: Lichess allows 100 bot-vs-bot
+  games per bot and day (`bot.vsBot.day`). A bot that has played its
+  100 refuses our challenge with HTTP 400 and the time until its reset;
+  it is not challenged again until then (at least
+  `--mm-decline-cooldown`), and the next attempt follows 15 s later.
 - **Validation at startup**: each `--mm-tc` entry must be a clock Lichess
   accepts (base 0, 15, 30, 45, 60 or 90 s or whole minutes up to 180;
   increment 0-60 s, so `1.2+0` is refused) and must be accepted by
@@ -701,7 +711,11 @@ How it works:
   matchmaking for 18723s (5h 12m 3s)`. Without that value the log shows
   what Lichess sent instead (`Lichess sent no ratelimit.seconds;
   response: ...`) and it waits at least 60 s, doubling on repeated 429s
-  up to 15 minutes. Fetching the online bots must finish
+  up to an hour. A challenge refused that way is the 200/day count:
+  matchmaking then also waits until the oldest challenge this run sent
+  in the last 24 h is a day old, when Lichess's count frees up. Every
+  429 also logs a `429 debug:` line with the full response (status,
+  headers, body). Fetching the online bots must finish
   within 15 s. HTTP 401/403 — typically a token without `challenge:write` —
   is explained once and disables matchmaking; incoming challenges are
   still accepted.
@@ -730,6 +744,7 @@ How it works:
 | `--mm-block LIST` | — | usernames never to challenge (case-insensitive) |
 | `--mm-max-online N` | 200 | how many online bots to fetch |
 | `--mm-max-per-hour N` | 20 | hard cap on matchmaking challenges per hour |
+| `--mm-max-per-day N` | 180 | hard cap on matchmaking challenges in any 24 h (Lichess allows 200) |
 
 Log lines: `matchmaking: challenged <name> (<rating>) <tc> casual|rated`
 (a `?` after the rating = provisional), `... accepted our challenge`,
@@ -744,7 +759,7 @@ time, an hour of cooldown) or make them longer: Lichess rate-limits
 challenge creation and may restrict accounts that spam challenges. Worst
 case with the defaults (every bot declines at once): one challenge every
 15 s until the hourly cap, never more than 20 per hour
-(`--mm-max-per-hour`); with bots that do not answer at all, the gaps grow
+(`--mm-max-per-hour`) nor 180 per day (`--mm-max-per-day`); with bots that do not answer at all, the gaps grow
 from 15 s up to 10 minutes. Incoming challenges that the bot
 declines do not restart the `--mm-idle` wait.
 

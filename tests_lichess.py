@@ -733,7 +733,7 @@ def test_help_mentions_flags():
                  "--mm-rating-range", "--mm-idle", "--mm-timeout",
                  "--mm-decline-cooldown", "--mm-avoid-repeat",
                  "--mm-allow-repeat", "--mm-block", "--mm-max-online",
-                 "--mm-max-per-hour", "--book", "--book-max-ply",
+                 "--mm-max-per-hour", "--mm-max-per-day", "--book", "--book-max-ply",
                  "--book-min-games", "--book-pick", "--book-speeds",
                  "--book-ratings", "--book-timeout", "--book-min-clock",
                  "--explorer-server"):
@@ -1203,6 +1203,71 @@ def test_mm_429_ratelimit_bounds():
         mm.hits429 = 0
         check(mm._pause_429() == 60.0 and mm._pause_429() == 120.0,
               "no ratelimit: doubling back-off as before")
+
+
+def test_mm_daily_cap():
+    srv = _mm_srv()
+    try:
+        srv.online_bots = [srv.bot_user("N%d" % i, 1600) for i in range(6)]
+        srv.mm_outcomes = {"n%d" % i: ("decline", "later") for i in range(6)}
+        srv.answer_delay = 0.02
+        with mm_consts(MM_RETRY_GAP=0.1):
+            run = Run(srv, MM + ["--mm-max-per-day", "2"])
+            run.wait(lambda: "--mm-max-per-day" in run.text(),
+                     what="daily cap")
+            time.sleep(0.5)
+            check(len(srv.challenge_posts()) == 2, "capped at 2: %d" %
+                  len(srv.challenge_posts()), run)
+            check("2 challenge(s) sent in the last 24h" in run.text(),
+                  "logged", run)
+            check("[challenge mm000001; 1/2 today]" in run.text(),
+                  "daily count on the challenge line", run)
+            check(run.stop(hard=False) == 0, "exit", run)
+    finally:
+        srv.close()
+
+
+def test_mm_429_without_reset_waits_for_the_day():
+    class A:
+        rate_limit_wait = 60.0
+    mm = lb.Matchmaker.__new__(lb.Matchmaker)
+    mm.args, mm.hits429, mm.next_attempt = A(), 0, 0.0
+    now = time.time()
+    with mm_consts(MM_MIN_429_PAUSE=60.0, MM_MAX_429_PAUSE=3600.0):
+        # oldest challenge 20h ago: Lichess's day frees up in about 4h
+        mm.posted = [now - 20 * 3600, now - 3600, now]
+        p = mm._pause_429(daily=True, before=now)
+        check(abs(p - 4 * 3600) < 5, "until the oldest is a day old: %g" % p)
+        # just restarted (only the refused POST known): plain back-off
+        mm.hits429, mm.posted = 0, [now]
+        check(mm._pause_429(daily=True, before=now) == 60.0, "back-off")
+        # oldest almost a day old: the back-off still applies
+        mm.hits429, mm.posted = 2, [now - lb.MM_DAY + 10, now]
+        check(mm._pause_429(daily=True, before=now) == 240.0, "doubling")
+        mm.hits429 = 10
+        check(mm._pause_429() == 3600.0, "doubling capped at 1h")
+
+
+def test_mm_opponent_daily_bot_limit():
+    """HTTP 400 with bot.vsBot.day: that bot is left alone until Lichess's
+    reset (not just --mm-decline-cooldown), and it is not our failure."""
+    srv = _mm_srv()
+    try:
+        srv.online_bots = [srv.bot_user("Busy", 1600)]
+        srv.mm_outcomes = {"busy": ("vsbot_limit", 7200)}
+        with mm_consts(MM_RETRY_GAP=0.05):
+            run = Run(srv, MM + ["--mm-decline-cooldown", "0"])
+            run.wait(lambda: "not challenging it for" in run.text(),
+                     what="opponent limit")
+            run.wait(lambda: "no suitable opponent" in run.text(),
+                     what="busy bot skipped")
+            check(len(srv.challenge_posts()) == 1, "asked once", run)
+            check("limit 'bot.vsBot.day' resets in 2h = 7200s" in
+                  run.text() and "not challenging it for 2h" in run.text(),
+                  "logged", run)
+            check(run.stop(hard=False) == 0, "exit", run)
+    finally:
+        srv.close()
 
 
 def test_mm_stop_while_accepted_plays_game():

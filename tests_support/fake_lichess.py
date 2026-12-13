@@ -10,7 +10,8 @@ Protocol violations (move out of turn, illegal move, bad auth) go to
 Matchmaking: `online_bots` is the list served by /api/bot/online;
 `mm_outcomes` scripts what a challenged bot does (by lower-case username):
 ("accept", {FakeGame kwargs}) -> gameStart and a game, ("decline", reason)
--> challengeDeclined event, "ignore" -> nothing (the bot must cancel).
+-> challengeDeclined event, "ignore" -> nothing (the bot must cancel),
+("vsbot_limit", seconds) -> HTTP 400 with a bot.vsBot.day `ratelimit`.
 Challenges to users not in `mm_outcomes` get the old canned answer.
 Without "challenge:write" in `scopes`, creating a challenge returns 403.
 Failure knobs: `mm_start_delay` (accepted -> gameStart delay, event-stream
@@ -405,6 +406,13 @@ class FakeLichess:
         if int(form.get("clock.limit", 0)) in self.bad_clock_limits:
             return self._send(h, 400, {"clock.limit": ["Invalid value"]})
         outcome = self.mm_outcomes.get(user.lower())
+        if outcome and outcome[0] == "vsbot_limit":
+            # that bot played its 100 bot games today (bot.vsBot.day)
+            return self._send(h, 400, {
+                "error": "%s played 100 games against other bots today, "
+                         "please wait until later to challenge them." % user,
+                "ratelimit": {"key": "bot.vsBot.day",
+                              "seconds": outcome[1]}})
         if outcome is None:
             return self._send(h, 200, {"challenge": {
                 "id": "out" + user[:4], "status": "created"}})

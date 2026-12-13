@@ -314,8 +314,7 @@ class Lichess:
                     msg = j.get("error") or j.get("message") or msg
                 except (ValueError, AttributeError):
                     pass
-                secs, key = parse_ratelimit(body) if e.code == 429 \
-                    else (None, None)
+                secs, key = parse_ratelimit(body)
                 raise ApiError(e.code, str(msg)[:200], secs, key,
                                body[:300] if e.code == 429 else None)
 
@@ -1709,7 +1708,9 @@ MM_MAX_GAP = 600.0        # per consecutive failure up to this
 MM_MIN_IDLE = 10.0        # floor for --mm-idle (s)
 MM_MIN_TIMEOUT = 15.0     # floor for --mm-timeout (s)
 MM_MIN_429_PAUSE = 60.0   # s at least after an HTTP 429; doubles on repeats
-MM_MAX_429_PAUSE = 900.0
+MM_MAX_429_PAUSE = 3600.0  # cap of that doubling (Lichess: "increase the
+                           # backoff duration on repeated 429s")
+MM_DAY = 86400.0           # Lichess counts challenges per user and day
 MM_MAX_SERVER_429_PAUSE = 86400.0   # cap on a Lichess `ratelimit.seconds`
 MM_FETCH_TIMEOUT = 15.0   # s for the whole /api/bot/online fetch
 MM_UNSURE_WAIT = 30.0     # s to wait for a gameStart for a challenge that
@@ -1876,7 +1877,8 @@ class Matchmaker:
         self.next_attempt = 0.0
         self.fails = 0            # consecutive declines / timeouts / errors
         self.hits429 = 0          # consecutive HTTP 429s
-        self.posted = []          # times of our challenge POSTs (last hour)
+        self.posted = []          # times of our challenge POSTs (last day)
+        self.capped_day_logged = False
         self.capped_logged = False
         self.seen = {}            # challenge id -> event seen before pending
         self.block = {b.strip().lower() for b in
@@ -1887,12 +1889,12 @@ class Matchmaker:
         a = self.args
         return ("matchmaking on: %s; %s; rating window +/-%d; idle %gs; "
                 "answer timeout %gs; decline cooldown %gs; at most %d "
-                "challenge(s)/hour; %s%s" % (
+                "challenge(s)/hour, %d/day; %s%s" % (
                     ", ".join("%s (%s)" % (fmt_tc(*tc), speed_of(*tc))
                               for tc in self.tcs),
                     "rated" if a.mm_rated else "casual", a.mm_rating_range,
                     a.mm_idle, a.mm_timeout, a.mm_decline_cooldown,
-                    a.mm_max_per_hour,
+                    a.mm_max_per_hour, a.mm_max_per_day,
                     "no repeat opponent" if a.mm_avoid_repeat
                     else "repeat opponents allowed",
                     "; blocked: " + ", ".join(sorted(self.block))
@@ -1934,11 +1936,23 @@ class Matchmaker:
         self.next_attempt = max(self.next_attempt,
                                 (now or time.time()) + max(gap, at_least))
 
-    def _pause_429(self, retry_after=None):
+    def _day_reset_in(self, now, before=None):
+        """Seconds until the oldest challenge we sent in the last day (and
+        before `before`) is a day old: our estimate of when Lichess's daily
+        challenge count (`challenge.create.user`, 200/day) frees up.
+        None without such a challenge (e.g. just after a restart)."""
+        old = [t for t in self.posted if now - t < MM_DAY and
+               (before is None or t < before)]
+        return (min(old) + MM_DAY - now) if old else None
+
+    def _pause_429(self, retry_after=None, daily=False, before=None):
         """Pause matchmaking after a 429.  When Lichess says when the limit
         resets (`ratelimit.seconds`), wait exactly that (at least
         MM_MIN_429_PAUSE, at most MM_MAX_SERVER_429_PAUSE); otherwise back
-        off 60 s, doubling on repeats up to MM_MAX_429_PAUSE."""
+        off 60 s, doubling on repeats up to MM_MAX_429_PAUSE.  `daily`
+        (a challenge POST refused without a reset time: the per-day
+        challenge count): wait at least until our oldest challenge of the
+        last day (sent before `before`) is a day old."""
         self.hits429 += 1
         if retry_after is not None:
             pause = min(max(retry_after, MM_MIN_429_PAUSE),
@@ -1946,6 +1960,10 @@ class Matchmaker:
         else:
             pause = min(max(self.args.rate_limit_wait, MM_MIN_429_PAUSE) *
                         2 ** (self.hits429 - 1), MM_MAX_429_PAUSE)
+            if daily:
+                reset = self._day_reset_in(time.time(), before)
+                if reset is not None:
+                    pause = max(pause, min(reset, MM_DAY))
         self.next_attempt = max(self.next_attempt, time.time() + pause)
         return pause
 
@@ -2005,14 +2023,26 @@ class Matchmaker:
         if now - self.idle_since < self.args.mm_idle or \
                 now < self.next_attempt:
             return
-        self.posted = [t for t in self.posted if now - t < 3600]
-        if len(self.posted) >= self.args.mm_max_per_hour:
-            self.next_attempt = self.posted[0] + 3600
+        self.posted = [t for t in self.posted if now - t < MM_DAY]
+        if len(self.posted) >= self.args.mm_max_per_day:
+            self.next_attempt = self.posted[0] + MM_DAY
+            if not self.capped_day_logged:
+                self.capped_day_logged = True
+                wait = self.next_attempt - now
+                self.log("matchmaking: %d challenge(s) sent in the last "
+                         "24h (--mm-max-per-day; Lichess allows 200/day): "
+                         "next one in %.0fs (%s)", len(self.posted), wait,
+                         fmt_duration(wait))
+            return
+        self.capped_day_logged = False
+        hour = [t for t in self.posted if now - t < 3600]
+        if len(hour) >= self.args.mm_max_per_hour:
+            self.next_attempt = hour[0] + 3600
             if not self.capped_logged:
                 self.capped_logged = True
                 self.log("matchmaking: %d challenge(s) sent in the last "
                          "hour (--mm-max-per-hour): next one in %.0fs",
-                         len(self.posted), self.next_attempt - now)
+                         len(hour), self.next_attempt - now)
             return
         self.capped_logged = False
         self._attempt()
@@ -2291,10 +2321,16 @@ class Matchmaker:
                                    max_429=0)
         except ApiError as e:
             if e.status == 429:
-                pause = self._pause_429(e.retry_after)
+                pause = self._pause_429(e.retry_after, daily=True,
+                                        before=sent)
                 self.log("matchmaking: rate limited (HTTP 429) challenging "
-                         "%s%s: pausing matchmaking for %gs (%s)", c["name"],
-                         fmt_ratelimit(e), pause, fmt_duration(pause))
+                         "%s%s: pausing matchmaking for %gs (%s)%s",
+                         c["name"], fmt_ratelimit(e), pause,
+                         fmt_duration(pause),
+                         "" if e.retry_after is not None else
+                         "; %d challenge(s) sent in the last 24h by this run"
+                         % len([t for t in self.posted
+                                if sent - t < MM_DAY]))
             elif e.status in (401, 403):
                 self.disabled = True
                 self.log("matchmaking: Lichess refused to create a challenge "
@@ -2313,6 +2349,17 @@ class Matchmaker:
                 if not self.tcs:
                     self.disabled = True
                 self._failed()
+            elif e.retry_after is not None:
+                # that bot has played its 100 bot games today
+                # (bot.vsBot.day): leave it alone until Lichess's reset
+                wait = min(max(e.retry_after, args.mm_decline_cooldown),
+                           MM_MAX_SERVER_429_PAUSE)
+                with self.lock:
+                    self.cooldown[c["id"]] = time.time() + wait
+                self.log("matchmaking: challenge to %s refused: %s%s: not "
+                         "challenging it for %s", c["name"], e,
+                         fmt_ratelimit(e), fmt_duration(wait))
+                self._declined()
             else:
                 with self.lock:
                     self.cooldown[c["id"]] = \
@@ -2348,10 +2395,12 @@ class Matchmaker:
             self._failed()
             return
         bot.outgoing.add(cid)   # Lichess echoes it on the event stream
-        self.log("matchmaking: challenged %s (%d%s) %s %s [challenge %s]",
+        self.log("matchmaking: challenged %s (%d%s) %s %s [challenge %s; "
+                 "%d/%d today]",
                  c["name"], c["rating"], "?" if c["prov"] else "",
                  fmt_tc(base, inc), "rated" if args.mm_rated else "casual",
-                 cid)
+                 cid, len([t for t in self.posted if sent - t < MM_DAY]),
+                 args.mm_max_per_day)
         with self.lock:
             self.sent += 1
             self.pending = {"id": cid, "user": c["id"], "name": c["name"],
@@ -2670,9 +2719,10 @@ class Bot:
                 self.log("error: --%s must not be negative",
                          name.replace("_", "-"))
                 return False
-        if a.mm_max_online < 1 or a.mm_max_per_hour < 1:
-            self.log("error: --mm-max-online and --mm-max-per-hour must be "
-                     "at least 1")
+        if a.mm_max_online < 1 or a.mm_max_per_hour < 1 or \
+                a.mm_max_per_day < 1:
+            self.log("error: --mm-max-online, --mm-max-per-hour and "
+                     "--mm-max-per-day must be at least 1")
             return False
         for name, floor in (("mm_idle", MM_MIN_IDLE),
                             ("mm_timeout", MM_MIN_TIMEOUT)):
@@ -3019,6 +3069,10 @@ def build_parser():
     g.add_argument("--mm-max-per-hour", type=int, default=20, metavar="N",
                    help="send at most N matchmaking challenges per hour "
                    "(default %(default)s)")
+    g.add_argument("--mm-max-per-day", type=int, default=180, metavar="N",
+                   help="send at most N matchmaking challenges in any 24h "
+                   "(default %(default)s; Lichess allows 200 a day and "
+                   "answers more with HTTP 429)")
     g = p.add_argument_group("logging")
     g.add_argument("--log-file", metavar="PATH",
                    help="also append the log to this file")
