@@ -44,6 +44,7 @@ prioritized improvement backlog.
 | `match.py` | Two-engine matches with an Elo verdict — the gate for every change |
 | `tournament.py` / `tournament.sh` | Round-robin tournaments on a real clock with a live web viewer ([Tournaments](#tournaments-with-live-web-viewer)) |
 | `analyze_games.py` | Stockfish analysis of Zimua's games: error rates by phase/bucket and their causes ([Game analysis](#game-analysis-analyze_gamespy)) |
+| `disagree.py` | A test set of positions from lost/drawn games where Zimua and Stockfish disagree, and a scorer for engines/nets on it ([Disagreement set](#disagreement-set-disagreepy)) |
 | `puzzles.py` | Lichess puzzles as a tactics test, with an estimated puzzle rating ([Puzzles](#puzzles-puzzlespy)) |
 | `lichess_bot.py` | Play on lichess.org as a BOT account, with matchmaking and an opening book ([Playing on Lichess](#playing-on-lichess-lichess_botpy)) |
 | `tests.py`, `tests_lichess.py` | Correctness tests ([Tests](#tests)) |
@@ -521,6 +522,63 @@ Causes that need the engine's own score, depth or time are only reported
 for PGNs with move comments (tournament.py, cutechess, BanksiaGUI);
 match.py PGNs give the Stockfish-side analysis only.
 
+## Disagreement set (disagree.py)
+
+`analyze_games.py` judges the moves that were *played*. `disagree.py`
+turns the losses and draws into a fixed **test set** of positions where
+the *current* Zimua and Stockfish disagree, so an eval or search change
+can be measured in minutes before it goes to a match (the match stays
+the verdict):
+
+```sh
+# Build: positions from the games Zimua lost or drew
+.venv/bin/python disagree.py build tournaments/night1/all.pgn \
+    --stockfish /usr/bin/stockfish --out sets/night1.jsonl
+# Score the current engine, then a candidate, on the held-out half
+.venv/bin/python disagree.py score sets/night1.jsonl
+.venv/bin/python disagree.py score sets/night1.jsonl --evalfile new.nnue
+.venv/bin/python disagree.py score sets/night1.jsonl \
+    --engine versions/zimua-1.11.py --evalfile none   # 1.11 with HCE
+```
+
+For every position where a selected player (`--players`, default
+"Zimua") is to move, after the book, in a game it lost or drew
+(`--results loss,draw`), Stockfish (`--depth 18`; the SQLite cache is
+shared with `analyze_games.py`) and the engine under test (`--engine`,
+default `main.py`, fixed `--nodes 40000` so runs are reproducible) are
+compared on the win% scale (Zimua's score divided by `--engine-scale
+0.75` first):
+
+- **eval gap** = win%(Zimua's search score) − win%(Stockfish); > 0 means
+  Zimua is too optimistic. The static-eval gap is recorded as well.
+- **move loss** = how much win% Zimua's chosen move gives up against
+  Stockfish's (a second Stockfish search after Zimua's move).
+
+A position is flagged when either reaches `--threshold` (10 win% points,
+lichess' "mistake"); its **kind** is `eval` (the score is wrong),
+`search` (the score is fine but the move is wrong) or `both`. Positions
+the mover has already lost (< `--lost` 10 win%) are skipped. A
+misjudgement lasts many moves, so consecutive flagged positions of one
+side form a run, and only its **onset** is kept (with `run_len` and the
+run's worst gap); at most `--max-per-game 3` runs per game.
+
+Each game goes wholly to the `test` or the `train` **split** (a hash of
+its moves; `--test-fraction 0.5`). `score` measures `test` by default;
+use only `train` for training data or tuning, or the test numbers stop
+meaning anything. Positions are auto-tagged with the phase, `closed` (≥ 3
+pawns blocked head-on) and `quiet` (not in check, Stockfish's move is not
+a capture/promotion); add your own tags (e.g. `outpost`, `bad-bishop`) to
+a record's `tags` list. `build` prints the flag rate per tag over *all*
+analysed positions (does Zimua really go wrong more in closed positions?);
+`score` prints, per kind and tag: **solved** (now within the threshold
+on what flagged the position), mean |gap|, mean signed gap (optimism),
+mean |static gap|, best-move match with Stockfish and mean move loss
+(`--json` saves it; `--no-move-loss` skips Stockfish).
+
+Zimua runs in-process under the interpreter that runs `disagree.py`:
+about 1 position/s per worker with CPython at 20k nodes; PyPy (with
+python-chess installed for it) is faster.
+
 ## Playing on Lichess (lichess_bot.py)
 
 `lichess_bot.py` connects Zimua to [lichess.org](https://lichess.org)
@@ -987,6 +1045,7 @@ python tests.py           # full suite (~2-3 min)
 python tests.py --quick   # skips the deepest perft counts (~20 s)
 python3 tests_lichess.py  # lichess_bot.py against local fake servers (~1.5 min)
 python3 tests_lichess.py book mm  # only tests whose name contains 'book' or 'mm'
+.venv/bin/python tests_disagree.py  # disagree.py helpers (instant)
 ```
 
 The suite verifies:
