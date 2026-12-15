@@ -81,6 +81,19 @@ class Helpers(unittest.TestCase):
                           for o in onsets], [(10, 3, 30), (60, 1, 25)])
         self.assertEqual(len(d.pick_onsets(runs, 0)), 4)
 
+    def test_help_renders(self):
+        # Formats every help string; a stray "%" crashes argparse (at
+        # startup on Python 3.14+, only for --help before that).
+        import contextlib
+        import io
+        for cmd in ("build", "score"):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), \
+                    self.assertRaises(SystemExit) as cm:
+                d.main([cmd, "--help"])
+            self.assertEqual(cm.exception.code, 0)
+            self.assertIn("win%", out.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

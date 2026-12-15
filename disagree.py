@@ -364,7 +364,7 @@ def add_common(ap):
                          "(default 0.75, see analyze_games.py)")
     ap.add_argument("--threshold", type=float, default=DEFAULT_THRESHOLD,
                     help="win%% points that count as a disagreement "
-                         "(default %g)" % DEFAULT_THRESHOLD)
+                         "(default %(default)g)")
     ap.add_argument("--cache", default=None,
                     help="Stockfish SQLite cache (default "
                          "analysis-cache.sqlite next to the input)")
@@ -722,7 +722,7 @@ def main(argv=None):
                         "detected as in analyze_games.py)")
     b.add_argument("--lost", type=float, default=DEFAULT_LOST,
                    help="skip positions where Stockfish gives the mover "
-                        "less than this win%% (default %g)" % DEFAULT_LOST)
+                        "less than this win%% (default %(default)g)")
     b.add_argument("--run-gap", type=int, default=8,
                    help="max plies between flagged positions of one run "
                         "(default 8)")
