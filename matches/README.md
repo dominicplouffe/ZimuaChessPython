@@ -296,7 +296,9 @@ put most of the lost rating in quiet positions with 21–26 men, and mostly
 in the evaluation: given 4× the time it still misplayed 19 of its 40 worst
 moves, rating them ~1.3 pawns better than Stockfish did. Response: add
 positions like those to the training data (`nnue/pgn_positions.py`,
-`datagen.py --start-fens --min-men 15 --max-men 28`, commit 5a20035).
+`datagen.py --start-fens --min-men 15 --max-men 28`, and `epd_suite.py`
+for the mistakes suite: added in commit 5a20035, removed again after this
+result; take them from that commit to retry).
 
 Data ("lichess-mg"): 139,131 positions from ~6,800 self-play games of the
 v1.10/v1.11 net at 1500 nodes (±25%), started from 9,814 positions of the
