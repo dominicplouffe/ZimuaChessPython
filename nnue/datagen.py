@@ -11,19 +11,6 @@ Run under PyPy for speed (no third-party packages needed):
 Self-play uses the hand-crafted evaluation unless --eval names a network
 (main.py otherwise auto-loads nnue/zimua.nnue on import).
 
-To aim the data at a phase, start the games from real positions instead of
-random openings and keep only positions with a given number of pieces:
-
-    pypy3 nnue/datagen.py --out data/mg --workers 4 --nodes 2000 \
-        --eval nnue/zimua.nnue --start-fens data/starts.txt \
-        --min-men 15 --max-men 28 --nodes-jitter 0.25
-
---start-fens is a file of FENs, one per line (nnue/pgn_positions.py writes
-one from PGN games). Each worker plays one game from each of its share of
-the lines, in random order, and stops when they run out. --min-men and
---max-men count all pieces, kings included; positions outside the window are
-played but not recorded.
-
 Each worker appends to <out>/w<N>-s<seed>.txt, one position per line:
 
     <fen>;<score>;<result>
@@ -66,21 +53,13 @@ def random_opening(pos, rng, plies):
     return bool(pos.gen_legal())
 
 
-def play_game(searcher, rng, nodes, depth, start_fen=None, men=(2, 32)):
+def play_game(searcher, rng, nodes, depth):
     """Play one self-play game. Returns (records, result) where records is a
-    list of (fen, stm_score) and result is from white's perspective.
-
-    With start_fen the game starts there instead of from a random opening.
-    Only positions with men[0] <= pieces <= men[1] are recorded."""
-    if start_fen is not None:
-        pos = engine.Position(start_fen)
-        if not pos.gen_legal():
-            return [], None
-    else:
-        pos = engine.Position()
-        plies = 8 + (1 if rng.random() < 0.5 else 0)
-        if not random_opening(pos, rng, plies):
-            return [], None
+    list of (fen, stm_score) and result is from white's perspective."""
+    pos = engine.Position()
+    plies = 8 + (1 if rng.random() < 0.5 else 0)
+    if not random_opening(pos, rng, plies):
+        return [], None
     # Reset the undo stacks so the game history starts here; keeps memory
     # small and makes repetition detection only see the actual game.
     pos = engine.Position(pos.to_fen())
@@ -119,8 +98,7 @@ def play_game(searcher, rng, nodes, depth, start_fen=None, men=(2, 32)):
             is_capture = pos.board[to] != engine.EMPTY \
                 or (move >> 17) == engine.FLAG_EP
             is_promo = (move >> 14) & 7
-            if not is_capture and not is_promo \
-                    and men[0] <= pos.npieces <= men[1]:
+            if not is_capture and not is_promo:
                 records.append((pos.to_fen(), score))
 
         if abs(wscore) >= ADJ_WIN_SCORE:
@@ -155,27 +133,9 @@ def select_eval(spec):
         engine.set_network(engine.load_network(spec))
 
 
-def read_start_fens(path):
-    """FENs from a file, one per line; blank lines and '#' comments skipped.
-    A line may carry more fields after a ';' (datagen format): only the FEN
-    is used."""
-    fens = []
-    with open(path) as f:
-        for line in f:
-            line = line.split(";")[0].strip()
-            if line and not line.startswith("#"):
-                fens.append(line)
-    return fens
-
-
 def worker(idx, args, seed):
     select_eval(args.eval)
     rng = random.Random(seed)
-    starts = None
-    if args.start_fens:
-        starts = read_start_fens(args.start_fens)[idx::args.workers]
-        rng.shuffle(starts)
-    men = (args.min_men, args.max_men)
     searcher = engine.Searcher()
     searcher.tt_limit = args.tt_mb * 1024 * 1024 // searcher.TT_ENTRY_BYTES
     path = os.path.join(args.out, "w%d-s%d.txt" % (idx, seed))
@@ -187,17 +147,7 @@ def worker(idx, args, seed):
                 break
             if args.positions and positions >= args.positions:
                 break
-            start = None
-            if starts is not None:
-                if not starts:
-                    break
-                start = starts.pop()
-            nodes = args.nodes
-            if args.nodes_jitter:
-                nodes = max(1, int(nodes * rng.uniform(1 - args.nodes_jitter,
-                                                       1 + args.nodes_jitter)))
-            records, result = play_game(searcher, rng, nodes, args.depth,
-                                        start, men)
+            records, result = play_game(searcher, rng, args.nodes, args.depth)
             if result is None:
                 continue
             res = "1" if result == 1.0 else ("0" if result == 0.0 else "0.5")
@@ -232,36 +182,9 @@ def main():
                          "path to a .nnue network")
     ap.add_argument("--seed", type=int, default=None,
                     help="base seed (default: random)")
-    ap.add_argument("--start-fens", default=None, metavar="FILE",
-                    help="start games from these FENs (one per line, each "
-                         "used once) instead of random openings; workers "
-                         "stop when their share runs out")
-    ap.add_argument("--min-men", type=int, default=2,
-                    help="record only positions with at least this many "
-                         "pieces, kings included (default 2)")
-    ap.add_argument("--max-men", type=int, default=32,
-                    help="... and at most this many (default 32)")
-    ap.add_argument("--nodes-jitter", type=float, default=0.0, metavar="F",
-                    help="vary the node limit per game uniformly by "
-                         "+-F (e.g. 0.25), for more varied games from the "
-                         "same start positions (default 0)")
     args = ap.parse_args()
-    if not args.hours and not args.positions and not args.start_fens:
-        ap.error("give --hours, --positions and/or --start-fens")
-    if not 0 <= args.nodes_jitter < 1:
-        ap.error("--nodes-jitter must be in [0, 1)")
-    if args.min_men > args.max_men:
-        ap.error("--min-men is above --max-men")
-    if args.start_fens:
-        fens = read_start_fens(args.start_fens)
-        if not fens:
-            ap.error("no FENs in %s" % args.start_fens)
-        for fen in fens:
-            try:
-                engine.Position(fen)
-            except Exception as exc:
-                ap.error("bad FEN in %s: %s (%s)" % (args.start_fens, fen,
-                                                     exc))
+    if not args.hours and not args.positions:
+        ap.error("give --hours and/or --positions")
     select_eval(args.eval)  # fail fast on a bad --eval path
     os.makedirs(args.out, exist_ok=True)
     base = args.seed if args.seed is not None else random.randrange(1 << 30)
