@@ -59,6 +59,36 @@ promotion, or it sees a mate), so generate roughly twice what you want to
 keep. Use `train.py --wdl 0` to train on the Stockfish score alone. One
 single-threaded Stockfish 16 labels about 90 positions/s at depth 9.
 
+### 1c. Optional: aim the data at a phase, from real games
+
+Self-play from random openings covers what the net plays against itself. To
+add positions like the ones Zimua actually meets (for example on Lichess) in
+the phase where it errs, take them from PGN games with
+`nnue/pgn_positions.py`. It writes the real positions (in this format, with the
+game's real result and a placeholder score of 0) and a list of start
+positions. Then label the real positions and play self-play games from the
+start positions, recording only a range of piece counts:
+
+```sh
+curl -s 'https://lichess.org/api/games/user/Zimua' > data/zimua.pgn
+.venv/bin/python nnue/pgn_positions.py data/zimua.pgn --min-men 15 \
+    --max-men 28 --out data/lz/real.txt --starts data/lz/starts.txt \
+    --starts-min-men 18 --starts-max-men 30
+.venv/bin/python nnue/label_stockfish.py --input data/lz/real.txt \
+    --out data/lz-real-sf.txt --stockfish /usr/games/stockfish --depth 12
+pypy3 nnue/datagen.py --out data/lz/selfplay --workers 4 --nodes 1500 \
+    --nodes-jitter 0.25 --eval nnue/zimua.nnue \
+    --start-fens data/lz/starts.txt --min-men 15 --max-men 28
+.venv/bin/python nnue/label_stockfish.py --input data/lz/selfplay \
+    --out data/lz-selfplay-sf.txt --stockfish /usr/games/stockfish --depth 12
+```
+
+`--start-fens` gives each worker its share of the file's lines, one game
+from each line in random order, and the worker stops when its share runs out.
+`--min-men`/`--max-men` count all pieces, kings included. Positions outside
+the window are played but not recorded. `--nodes-jitter F` varies the node
+limit per game by ±F, so games from similar start positions differ.
+
 ## 2. Training
 
 ```
