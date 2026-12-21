@@ -1850,76 +1850,6 @@ def test_nnue_uci(net_path, net2_path, net3_path=None):
             proc.kill()
 
 
-def test_training_data():
-    """nnue/datagen.py games from start positions with a piece window, and
-    nnue/pgn_positions.py (the latter only with python-chess)."""
-    print("training data (datagen --start-fens / --min-men, pgn_positions):")
-    nnue_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                            "nnue")
-    if nnue_dir not in sys.path:
-        sys.path.insert(0, nnue_dir)
-    import datagen
-    start = ("r1bq1rk1/pp2bppp/2n1pn2/2pp4/2PP4/2N1PN2/PP2BPPP/R2QKB1R"
-             " w KQ - 0 8")
-    rng = random.Random(5)
-    games = []
-    for _ in range(2):
-        records, result = datagen.play_game(Searcher(), rng, 300,
-                                            engine.MAX_PLY, start, (10, 24))
-        games.append((records, result))
-    ok_result = all(r in (0.0, 0.5, 1.0) for _, r in games)
-    check("seeded games end with a result", ok_result,
-          str([r for _, r in games]))
-    men = [Position(f).npieces for recs, _ in games for f, _ in recs]
-    check("seeded games record only 10-24 men", bool(men) and
-          all(10 <= m <= 24 for m in men),
-          "%d records, men %s..%s" % (len(men), min(men or [0]),
-                                      max(men or [0])))
-    fd, path = tempfile.mkstemp(suffix=".txt")
-    with os.fdopen(fd, "w") as f:
-        f.write("# comment\n\n%s\n%s;12;1\n" % (start, START_FEN))
-    try:
-        fens = datagen.read_start_fens(path)
-    finally:
-        os.remove(path)
-    check("read_start_fens skips comments, keeps the FEN field",
-          fens == [start, START_FEN], str(fens))
-
-    try:
-        import chess  # noqa: F401
-    except ImportError:
-        print("  pgn_positions: skipped (python-chess not installed)")
-        return
-    import pgn_positions
-    game = ('[Event "t"]\n[White "Zimua"]\n[Black "X"]\n[Result "1-0"]\n\n'
-            "1. e4 e5 2. Nf3 Nc6 3. Bb5 a6 4. Bxc6 dxc6 5. O-O 1-0\n\n")
-    tmp = tempfile.mkdtemp(prefix="zimua-pgn-")
-    pgn, out, st = (os.path.join(tmp, n) for n in ("g.pgn", "o.txt", "s.txt"))
-    with open(pgn, "w") as f:
-        f.write(game + game.replace("1-0", "*"))  # 2nd: unfinished
-    try:
-        pgn_positions.main([pgn, "--out", out, "--starts", st,
-                            "--starts-max-men", "31", "--skip-plies", "1"])
-        with open(out) as f:
-            lines = f.read().splitlines()
-        with open(st) as f:
-            starts = f.read().splitlines()
-    finally:
-        for n in (pgn, out, st):
-            if os.path.exists(n):
-                os.remove(n)
-        os.rmdir(tmp)
-    # Plies 1..8 have a next move; the ones before Bxc6 and dxc6 are
-    # captures, so 6 quiet positions remain; only the last (after dxc6)
-    # has 30 men, the rest 32.
-    check("pgn_positions keeps quiet positions with the game result",
-          len(lines) == 6 and all(l.endswith(";0;1") for l in lines),
-          str(len(lines)))
-    check("pgn_positions --starts uses its own piece window",
-          len(starts) == 1 and starts[0].startswith("r1bqkbnr/1pp2ppp/p1p5"),
-          str(starts))
-
-
 def run_rules_and_search(label, eval_specific, perft_cap=None):
     print("=== %s ===" % label)
     test_perft(perft_cap)
@@ -1985,8 +1915,6 @@ def main():
             test_nnue_king_buckets(net, label)
         test_nnue_incremental(test_net3)
         test_nnue_symmetry(test_net3)
-        engine.set_network(None)
-        test_training_data()
         engine.set_network(default_net)
         test_uci()
         test_syzygy()

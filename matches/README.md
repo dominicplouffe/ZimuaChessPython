@@ -289,6 +289,52 @@ future changes against v1.11.
    showed under half of each move being searched — one of the largest
    gain of the project came from using it.
 
+### Middlegame data from Lichess games (2026-12-21)
+
+Stockfish analysis of Zimua's first 300 Lichess games (blitz, against bots)
+put most of the lost rating in quiet positions with 21–26 men, and mostly
+in the evaluation: given 4× the time it still misplayed 19 of its 40 worst
+moves, rating them ~1.3 pawns better than Stockfish did. Response: add
+positions like those to the training data (`nnue/pgn_positions.py`,
+`datagen.py --start-fens --min-men 15 --max-men 28`, and `epd_suite.py`
+for the mistakes suite: added in commit 5a20035, removed again after this
+result; take them from that commit to retry).
+
+Data ("lichess-mg"): 139,131 positions from ~6,800 self-play games of the
+v1.10/v1.11 net at 1500 nodes (±25%), started from 9,814 positions of the
+300 games (18–30 men), recorded only at 15–28 men, labelled by Stockfish
+16 at **depth 12** (gen1/gen2: depth 9). The 8,663 real positions were
+left out (they hold the EPD suite's positions).
+
+Both nets: H=64, B=8, `--cp-scale 0.75 --wdl 0.1`, warm-started from the
+v1.11 net (`--init-from nnue/zimua.nnue`), 20 epochs. The control differs
+only by leaving lichess-mg out. Baseline in both matches: main.py with
+`EvalFile=versions/zimua-1.11.nnue`, so only the net differs.
+
+| # | Date | Candidate | Baseline | Games | Result (W-L-D) | Elo (95% CI) | LOS | Verdict | Action taken |
+|---|------|-----------|----------|-------|----------------|--------------|-----|---------|--------------|
+| 45 | 2026-12-21 | net: gen1 + gen2 + lichess-mg (book seed 1) | v1.11 net | 300 | 88-125-87 | **−43 (−77..−10)** | 1% | REGRESSION | not shipped |
+| 46 | 2026-12-21 | control: gen1 + gen2 only, same recipe (book seed 1) | v1.11 net | 300 | 129-111-60 | +21 (−14..+56) | 88% | inconclusive | extend once (book seed 2) before batching or dropping |
+
+**Reading:** the retraining recipe is not the cause (#46 is level or
+slightly up), so the lichess-mg data cost ≈ 60 Elo (#45 vs #46, measured
+indirectly against the same baseline). On the 108-position suite of
+Zimua's Lichess mistakes (`epd_suite.py`, 6 s a position), the candidate
+solved 35 and avoided the game move in 62, against the control's 28 and
+48. But 41 of those positions were also in lichess-mg, and it still lost
+the match.
+
+**Lessons:**
+1. **Fixing the recorded mistakes is not playing better.** A suite built
+   from one's own games rewards a net that has seen them. Keep the suite
+   apart from the training data (`zimua-mistakes-unseen.epd`: 67
+   positions) and let match.py decide.
+2. **Narrow data can hurt a small net.** A few percent of the set, all from 300
+   games, all from Zimua's own opening book, at a different label depth,
+   pulled the H=64 net the wrong way. Likely suspects, not yet separated:
+   the narrow source, the depth-12 vs depth-9 label mix, and the
+   low-node self-play results in the WDL target.
+
 ## Decision rules
 
 - **GAIN** (ship + snapshot): 95% CI entirely above zero, **or** LOS ≥ 95%
