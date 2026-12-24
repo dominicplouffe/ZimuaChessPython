@@ -285,7 +285,7 @@ bench and a self-vs-self noise floor before spending a match on them.
 | Item | Notes |
 |------|-------|
 | ~~N1 NNUE output buckets~~ | Done: shipped in v1.9 (+62 vs v1.8). Open question: how much came from buckets vs data — a `--buckets 1` control on the same data would tell |
-| **N2 More / better NNUE data** | gen2 shipped in v1.10 (+115); gen1 is fully labelled. Tried: 139k middlegame positions seeded from Zimua's Lichess games, depth-12 labels: −60 Elo (ledger #45–46). Next: gen3 from the v1.10/v1.11 net at depth 9; deeper labels only for a whole generation, not mixed in |
+| **N2 More / better NNUE data** | gen2 shipped in v1.10 (+115); gen1 is fully labelled. Tried: 139k middlegame positions seeded from Zimua's Lichess games, depth-12 labels: −60 Elo (ledger #45–46). gen3 from the v1.10/v1.11 net (2000 nodes, 8 h) was labelled at depth 9, but gen2 used depth 11 (nnue/README.md, "Data generations so far"); if gen3 does not gain, relabel it at depth 11 before judging it |
 | **N4 King buckets** | Code ready (`--king-buckets`, `--init-from`); retry when the dataset is several times larger (or with 8+ buckets) |
 | **N3 Retune search margins for the net** | Lower priority after the v1.9 analysis (only ~10% of errors were search misses within Zimua's depth) |
 | **T1 Texel tuning on the matches/ archive** | Highest expected value in the dossier: fit PSTs/passers/values by logistic regression on own games (+ Stockfish-labeled positions), zero runtime cost. The `--nodes` match mode (T4) exists to validate the result cheaply |

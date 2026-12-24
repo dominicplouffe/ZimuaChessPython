@@ -332,8 +332,9 @@ the match.
 2. **Narrow data can hurt a small net.** A few percent of the set, all from 300
    games, all from Zimua's own opening book, at a different label depth,
    pulled the H=64 net the wrong way. Likely suspects, not yet separated:
-   the narrow source, the depth-12 vs depth-9 label mix, and the
-   low-node self-play results in the WDL target.
+   the narrow source and the low-node self-play results in the WDL
+   target. (Mixing label depths is less likely: gen1 at depth 9 and gen2
+   at depth 11 were already mixed in the v1.10 net.)
 
 ## Decision rules
 
