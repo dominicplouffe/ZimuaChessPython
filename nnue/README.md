@@ -59,6 +59,32 @@ promotion, or it sees a mate), so generate roughly twice what you want to
 keep. Use `train.py --wdl 0` to train on the Stockfish score alone. One
 single-threaded Stockfish 16 labels about 90 positions/s at depth 9.
 
+### Data generations so far
+
+The exact commands (from the training machine's shell history), so a new
+generation can match them. All self-play: 4 workers, `--nodes 2000`,
+`--hours 8`.
+
+| Data | Self-play eval | Stockfish depth | Labelled | Used by |
+|------|----------------|-----------------|----------|---------|
+| gen1 | hand-crafted (default) | 9 | ~3.5M (all) | v1.8, v1.9, v1.10 |
+| gen2 | `--eval versions/zimua-1.9.nnue` | **11** | ~2.3M | v1.10 |
+| gen3 (2026-12-24, 3 workers) | `--eval nnue/zimua.nnue` (the v1.10/v1.11 net) | **11** (depth 9 was −94, ledger #47) | ~2.0M | v1.12 |
+
+The v1.10 net (G64) and the v1.12 net were trained with:
+
+```sh
+.venv/bin/python nnue/train.py --data data/gen1-sf.txt data/gen2-sf.txt \
+    --hidden 64 --buckets 8 --init-from versions/zimua-1.9.nnue \
+    --epochs 20 --threads 4 --cp-scale 0.75 --wdl 0.1 --out data/net-G64.nnue
+.venv/bin/python nnue/train.py --data data/gen1-sf.txt data/gen2-sf.txt \
+    data/gen3-sf11.txt --hidden 64 --buckets 8 --init-from nnue/zimua.nnue \
+    --epochs 20 --threads 4 --cp-scale 0.75 --wdl 0.1 --out nnue/gen3-d11.nnue
+```
+
+Label at depth 11: on the same gen3 positions, depth-9 labels cost about
+140 Elo against depth 11 (ledger #47–48).
+
 ## 2. Training
 
 ```

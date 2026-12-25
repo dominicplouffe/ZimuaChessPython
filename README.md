@@ -15,7 +15,10 @@ data for another **+62 Elo** over v1.8 (600 games, CI +37..+88), and
 v1.10, trained on a second generation of positions from v1.9's own
 games, **+115 Elo** over v1.9 (600 games, CI +89..+141). v1.11 keeps that
 net and fixes time management: it had been using under half of its
-thinking time (**+236 Elo** at 100 ms/move, +45 on a 10+0.1 clock). See
+thinking time (**+236 Elo** at 100 ms/move, +45 on a 10+0.1 clock).
+v1.12 adds a third generation of self-play data from the v1.11 net,
+labelled at Stockfish depth 11: **+44 Elo** over v1.11 (600 games, CI
++20..+69). See
 [Neural-network evaluation](#neural-network-evaluation-nnue) below.
 
 **How strong is it?** A first absolute check: Zimua 1.10 won **15 of 15
@@ -76,11 +79,11 @@ prioritized improvement backlog.
 
 **Evaluation**
 
-- NNUE (default since v1.8): the shipped net `nnue/zimua.nnue` (v1.10's,
-  also used by v1.11) has
-  H=64 and 8 output buckets, trained on two generations of
+- NNUE (default since v1.8): the shipped net `nnue/zimua.nnue` (v1.12's)
+  has H=64 and 8 output buckets, trained on three generations of
   Stockfish-labelled positions from Zimua's own self-play games (gen1
-  from hand-crafted-eval play, gen2 from the v1.9 net). A small quantized network (768 inputs per perspective → shared
+  from hand-crafted-eval play, gen2 from the v1.9 net, gen3 from the
+  v1.10/v1.11 net). A small quantized network (768 inputs per perspective → shared
   feature transformer of width H → CReLU → 1 output, side-to-move
   relative), loaded from `nnue/zimua.nnue` with the standard library only
   (`struct`/`array`, "ZNN1" format, "ZNN2" with B material-indexed
@@ -368,7 +371,7 @@ The development workflow for every strength-affecting change:
 1. Make the change in `main.py`.
 2. `python tests.py --quick` — correctness first.
 3. `.venv/bin/python match.py --games 200` against the frozen baseline —
-   currently v1.11: releases up to v1.10 use only about half their
+   currently v1.12: releases up to v1.10 use only about half their
    thinking time, so a match against them mostly measures that.
 4. Keep the change only on a GAIN verdict; then `python snapshot.py <ver>`
    to make it the new baseline.

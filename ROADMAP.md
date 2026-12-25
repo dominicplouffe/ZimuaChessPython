@@ -15,7 +15,7 @@ and keep only what actually wins games.
 | Board | 0x88 mailbox, incremental Zobrist hashing, incremental eval/phase |
 | Rules | Complete: castling, en passant (incl. pin edge cases), promotions, fifty-move, threefold repetition, stalemate, insufficient material — perft-verified against published counts and cross-validated move-by-move against python-chess |
 | Search | Iterative deepening, negamax + alpha-beta, PVS, quiescence with delta pruning, transposition table, null-move pruning (R=3 static), LMR, check extension, killer + history ordering, MVV-LVA, mate-distance pruning, correct mate scores |
-| Eval | NNUE since v1.8; v1.10: 768→64→1 with 8 material-indexed output buckets (ZNN2), trained on gen1+gen2 Stockfish-labelled self-play data (see X5, N1, N2). King-bucket inputs (ZNN3) supported but not shipped (N4). Fallback: material + tapered PeSTO piece-square tables + passed pawns (incrementally maintained), tempo bonus |
+| Eval | NNUE since v1.8; v1.12: 768→64→1 with 8 material-indexed output buckets (ZNN2), trained on gen1+gen2+gen3 Stockfish-labelled self-play data (see X5, N1, N2). King-bucket inputs (ZNN3) supported but not shipped (N4). Fallback: material + tapered PeSTO piece-square tables + passed pawns (incrementally maintained), tempo bonus |
 | Draw handling | Repetition, fifty-move (with checkmate-on-100th-ply exception), insufficient material — inside the search |
 | Protocol | UCI: `uci`, `isready`, `setoption`, `ucinewgame`, `position`, `go` (movetime / wtime / btime / winc / binc / movestogo / depth / nodes / infinite), `stop`, `quit`; search on a thread so `stop` is instant; `ThinkTime` and `MoveOverhead` options; debug commands `d`, `perft`, `eval` |
 | Time management | Since v1.11: movetime/ThinkTime use the full time; clock target `remaining/movestogo + 0.75·inc` (≤ ¼ clock), no new iteration after 0.6×target, hard abort at min(3×target, 0.35×remaining); aborted iterations keep their completed root moves; MoveOverhead 20 ms |
@@ -235,6 +235,7 @@ other; (3) the gain grows with time control.
 | N1 | NNUE output buckets (+ more data) | ✅ v1.9: B=8, ~3.1M positions, +62 Elo vs v1.8 (600 games, CI +37..+88); buckets vs data share not separated |
 | N2 | Second-generation data (gen2 from v1.9's own games) | ✅ v1.10: +115 Elo vs v1.9 (600 games, CI +89..+141) |
 | U5 | Time management (basic) | ✅ v1.11: +236 Elo at 100 ms (137 games), +45 on 10+0.1 clock (100 games) |
+| N2 | Third-generation data (gen3 from the v1.10/v1.11 net, depth-11 labels) | ✅ v1.12: +44 Elo vs v1.11 (600 games, CI +20..+69); the same data at depth 9 was −94 |
 | N4 | King-bucket inputs (HalfKA-style, ZNN3) | ⏸ built; KB=4 measured ~45 Elo below the same net without it at current data size — parked |
 | — | Wider net H=128 (with buckets) | ❌ −30 vs v1.9 (300 games) — width is not the lever at this speed |
 | X1 | PyPy | ✅ +269 Elo measured; default via wrappers |
@@ -285,7 +286,7 @@ bench and a self-vs-self noise floor before spending a match on them.
 | Item | Notes |
 |------|-------|
 | ~~N1 NNUE output buckets~~ | Done: shipped in v1.9 (+62 vs v1.8). Open question: how much came from buckets vs data — a `--buckets 1` control on the same data would tell |
-| **N2 More / better NNUE data** | gen2 shipped in v1.10 (+115); gen1 is fully labelled. Tried: 139k middlegame positions seeded from Zimua's Lichess games, depth-12 labels: −60 Elo (ledger #45–46). Next: gen3 from the v1.10/v1.11 net at depth 9; deeper labels only for a whole generation, not mixed in |
+| **N2 More / better NNUE data** | gen3 shipped in v1.12 (+44 vs v1.11, depth-11 labels; at depth 9 the same positions measured −94). Next: relabel gen1 (3.5M positions, still depth 9) at depth 11 — labelling only, no new self-play; then gen4 from the v1.12 net at depth 11. Tried and dropped: 139k middlegame positions seeded from Zimua's Lichess games (−60, ledger #45–46) |
 | **N4 King buckets** | Code ready (`--king-buckets`, `--init-from`); retry when the dataset is several times larger (or with 8+ buckets) |
 | **N3 Retune search margins for the net** | Lower priority after the v1.9 analysis (only ~10% of errors were search misses within Zimua's depth) |
 | **T1 Texel tuning on the matches/ archive** | Highest expected value in the dossier: fit PSTs/passers/values by logistic regression on own games (+ Stockfish-labeled positions), zero runtime cost. The `--nodes` match mode (T4) exists to validate the result cheaply |
