@@ -280,7 +280,11 @@ future changes against v1.11.
 5. **Gains grow with time control**: +28–53 at 100 ms, ~+145–190 at 60+1.
 6. **Data from the current net's own games beat more capacity and new
    inputs** (v1.10: +115 vs F128 −30 and K4 +85). Analyse games first
-   (`analyze_games.py`), then fix what they show.
+   (`analyze_games.py`), then fix what they show. *Correction
+   (2026-12-25):* #42 changed three things at once (gen2 data, the first
+   quantization-aware training, and ~20% faster code than frozen v1.9),
+   so the +115 was never shown to come from the data alone. Adding data
+   was first measured cleanly in #45–48 (see v1.12).
 7. **Control the instrument.** Identical-engine matches are a cheap
    check that a measurement is fair; they exposed per-process JIT speed
    luck worth ±60 Elo per match. Restart engines and warm them up
@@ -335,6 +339,39 @@ the match.
    the narrow source and the low-node self-play results in the WDL
    target. (Mixing label depths is less likely: gen1 at depth 9 and gen2
    at depth 11 were already mixed in the v1.10 net.)
+
+### v1.12: third-generation data, depth-11 labels (2026-12-24/25)
+
+gen3 = 8 hours of self-play by the v1.10/v1.11 net (`datagen.py --eval
+nnue/zimua.nnue --nodes 2000`, 3 workers), Stockfish-labelled. It was first
+labelled at depth 9, then, once the shell history showed gen2 had been
+labelled at depth 11 (not 9 as assumed), again at depth 11: ~2.0M
+positions. Nets: the #45–46 recipe (H=64, B=8, `--cp-scale 0.75 --wdl
+0.1`, warm-started from the v1.11 net, 20 epochs) on gen1 + gen2 + gen3.
+Baseline: main.py with `EvalFile=versions/zimua-1.11.nnue`, so only the net
+differs.
+
+| # | Date | Candidate | Baseline | Games | Result (W-L-D) | Elo (95% CI) | LOS | Verdict | Action taken |
+|---|------|-----------|----------|-------|----------------|--------------|-----|---------|--------------|
+| 47 | 2026-12-24 | gen3 labelled at depth 9 (book seed 1) | v1.11 net | 95 (stopped) | 20-45-30 | −94 (−156..−37) | 0% | REGRESSION | relabelled at depth 11 |
+| 48 | 2026-12-25 | gen3 labelled at depth 11 (book seed 1) | v1.11 net | 300 | 122-98-80 | +28 (−6..+62) | 95% | GAIN (batch, at the threshold) | confirmation batch |
+| 48b | 2026-12-25 | same, batch 2 (book seed 2) (pooled: 600 games, 260-184-156, **+44, CI +20..+69, LOS 100%**) | v1.11 net | 300 | 138-86-76 | +61 (+27..+96) | 100% | pooled GAIN | shipped as **v1.12** |
+| 49 | 2026-12-24 | check: dev-tip search code vs frozen v1.10 code, same net, `--nodes 2000` (how datagen searches) | v1.10 | 100 | 46-32-22 | +49 (−11..+112) | 94% | no harm | the v1.11 time-management rewrite did not weaken self-play |
+
+**Reading:** the same gen3 positions are ~140 Elo apart depending on
+label depth (#47 vs #48/48b), so label depth was the lever, not the data's
+source (#49 rules out the search code that generated it). The gain is a
+third larger than the control's single batch (#46: +21), so gen3 adds
+something beyond retraining, though #46 was never extended.
+
+**Lessons:**
+1. **Label depth matters more than data volume.** Depth-9 labels made a
+   1.9M-position generation worth about −90; depth 11 made it worth +44.
+   gen1 (3.5M positions, the largest set) is still labelled at depth 9:
+   relabelling it at depth 11 is the next data step.
+2. **Write the recipe down.** gen2's label depth lived only in the shell
+   history, and assuming depth 9 cost a day. nnue/README.md ("Data
+   generations so far") now records every generation's exact commands.
 
 ## Decision rules
 
